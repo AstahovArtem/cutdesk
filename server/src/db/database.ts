@@ -1,0 +1,253 @@
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+export interface StudioDb {
+  db: DatabaseSync;
+  dbPath: string;
+  close(): void;
+}
+
+export function getDefaultWorkspaceRoot(): string {
+  if (process.env.STUDIO_WORKSPACE_ROOT) {
+    return process.env.STUDIO_WORKSPACE_ROOT;
+  }
+  const parentCandidate = path.resolve(__dirname, "../../../..");
+  if (fs.existsSync(path.join(parentCandidate, "content-plan", "plan.js"))) {
+    return parentCandidate;
+  }
+  const homeWorkspace = path.join(process.env.HOME || parentCandidate, "CutdeckWorkspace");
+  if (fs.existsSync(homeWorkspace)) {
+    return homeWorkspace;
+  }
+  return parentCandidate;
+}
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS topics (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  emoji TEXT NOT NULL DEFAULT '📁',
+  sort_order INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS content_items (
+  id TEXT PRIMARY KEY,
+  topic_id TEXT NOT NULL,
+  type TEXT NOT NULL,
+  title TEXT NOT NULL,
+  status TEXT NOT NULL,
+  role TEXT,
+  format TEXT,
+  date TEXT,
+  body TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  hook_title TEXT NOT NULL DEFAULT '',
+  cheat_sheet TEXT NOT NULL DEFAULT '',
+  links_json TEXT NOT NULL DEFAULT '[]',
+  related_item_id TEXT,
+  reel_dir TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS inbox_entries (
+  id TEXT PRIMARY KEY,
+  raw_text TEXT NOT NULL,
+  source TEXT NOT NULL,
+  audio_path TEXT,
+  ai_result_json TEXT,
+  status TEXT NOT NULL DEFAULT 'new',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_sessions (
+  id TEXT PRIMARY KEY,
+  item_id TEXT,
+  scope TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  external_session_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  attachments_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reel_jobs (
+  id TEXT PRIMARY KEY,
+  item_id TEXT,
+  reel_dir TEXT NOT NULL,
+  source_video TEXT NOT NULL,
+  step TEXT NOT NULL,
+  status TEXT NOT NULL,
+  progress INTEGER NOT NULL DEFAULT 0,
+  current_stage TEXT NOT NULL DEFAULT '',
+  title_text TEXT NOT NULL DEFAULT '',
+  output_video TEXT,
+  cover_image TEXT,
+  sheet_image TEXT,
+  duration_before REAL,
+  duration_after REAL,
+  logs TEXT NOT NULL DEFAULT '',
+  error TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS reel_revisions (
+  id TEXT PRIMARY KEY,
+  item_id TEXT,
+  reel_dir TEXT NOT NULL,
+  feedback_text TEXT NOT NULL,
+  screenshot_path TEXT,
+  config_diff_json TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  ai_summary TEXT,
+  job_id TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_runs (
+  id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  prompt_preview TEXT NOT NULL,
+  status TEXT NOT NULL,
+  duration_ms INTEGER,
+  output_preview TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS post_versions (
+  id TEXT PRIMARY KEY,
+  item_id TEXT NOT NULL,
+  label TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS article_assets (
+  id TEXT PRIMARY KEY,
+  item_id TEXT NOT NULL,
+  file_name TEXT NOT NULL,
+  original_name TEXT NOT NULL DEFAULT '',
+  caption TEXT NOT NULL DEFAULT '',
+  mime_type TEXT NOT NULL DEFAULT 'image/png',
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS author_memory (
+  id TEXT PRIMARY KEY,
+  category TEXT NOT NULL DEFAULT 'fact',
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'manual',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scheduled_tg_posts (
+  id TEXT PRIMARY KEY,
+  item_id TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  text TEXT NOT NULL,
+  scheduled_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  error TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_content_items_topic_id ON content_items(topic_id);
+CREATE INDEX IF NOT EXISTS idx_chat_sessions_scope_item ON chat_sessions(scope, item_id);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session_id ON chat_messages(session_id);
+CREATE INDEX IF NOT EXISTS idx_reel_jobs_reel_dir ON reel_jobs(reel_dir);
+CREATE INDEX IF NOT EXISTS idx_reel_revisions_reel_dir ON reel_revisions(reel_dir);
+CREATE INDEX IF NOT EXISTS idx_agent_runs_created_at ON agent_runs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_post_versions_item_created ON post_versions(item_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_article_assets_item_id ON article_assets(item_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_author_memory_cat_updated ON author_memory(category, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_scheduled_tg_posts_status_at ON scheduled_tg_posts(status, scheduled_at ASC);
+`;
+
+export function initDatabase(dbPath?: string, workspaceRoot?: string): StudioDb {
+  const root = workspaceRoot || getDefaultWorkspaceRoot();
+  const resolvedDbPath =
+    dbPath || process.env.STUDIO_DB_PATH || path.resolve(root, "studio/data/studio.db");
+
+  if (resolvedDbPath !== ":memory:") {
+    fs.mkdirSync(path.dirname(resolvedDbPath), { recursive: true });
+  }
+
+  const db = new DatabaseSync(resolvedDbPath);
+
+  if (resolvedDbPath !== ":memory:") {
+    db.exec("PRAGMA journal_mode = WAL;");
+  }
+  db.exec("PRAGMA foreign_keys = ON;");
+  db.exec("PRAGMA busy_timeout = 5000;");
+  db.exec(SCHEMA_SQL);
+
+  // Additive schema migrations for existing SQLite databases
+  const itemCols = new Set(
+    (
+      db.prepare("PRAGMA table_info(content_items)").all() as Array<{
+        name: string;
+      }>
+    ).map((c) => c.name),
+  );
+  if (!itemCols.has("reel_goal")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN reel_goal TEXT;");
+  }
+  if (!itemCols.has("series")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN series TEXT NOT NULL DEFAULT '';");
+  }
+  if (!itemCols.has("shot_notes")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN shot_notes TEXT NOT NULL DEFAULT '';");
+  }
+  if (!itemCols.has("caption")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN caption TEXT NOT NULL DEFAULT '';");
+  }
+  if (!itemCols.has("platform")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN platform TEXT;");
+  }
+  if (!itemCols.has("article_goal")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN article_goal TEXT;");
+  }
+  if (!itemCols.has("hubs")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN hubs TEXT NOT NULL DEFAULT '';");
+  }
+  if (!itemCols.has("publish_meta_json")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN publish_meta_json TEXT NOT NULL DEFAULT '';");
+  }
+
+  let closed = false;
+  return {
+    db,
+    dbPath: resolvedDbPath,
+    close(): void {
+      if (!closed) {
+        closed = true;
+        db.close();
+      }
+    },
+  };
+}

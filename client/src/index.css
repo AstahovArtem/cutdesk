@@ -1,0 +1,102 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    --bg-canvas: #0b1222;
+    --bg-sidebar: #0d172a;
+    --bg-surface: #131e33;
+    --bg-elevated: #1c2a44;
+    --border-subtle: #263656;
+    --accent-amber: #eab308;
+    --accent-blue: #3b82f6;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: #0b1222;
+    color: #f1f5f9;
+    font-family:
+      -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI",
+      Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: #263656;
+  }
+}
+
+/* Subtle dark scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #243554;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #354c76;
+}
+
+/* Custom utility helpers */
+.studio-card {
+  background-color: #131e33;
+  border: 1px solid #263656;
+  border-radius: 0.75rem;
+}
+
+.studio-panel {
+  background-color: #1c2a44;
+  border: 1px solid #2b3f63;
+  border-radius: 0.75rem;
+}
+
+.studio-input {
+  background-color: #0f192d;
+  border: 1px solid #263656;
+  color: #f1f5f9;
+  border-radius: 0.5rem;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.studio-input:focus {
+  outline: none;
+  border-color: #3b82f6;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.22);
+}
+
+.studio-input::placeholder {
+  color: #64748b;
+}
+
+@keyframes pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.55);
+  }
+  70% {
+    box-shadow: 0 0 0 10px rgba(239, 68, 68, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0);
+  }
+}
+
+.recording-pulse {
+  animation: pulse-ring 1.5s infinite;
+}

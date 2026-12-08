@@ -1,0 +1,31 @@
+{
+  "name": "cutdeck",
+  "version": "1.4.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Локальная macOS-студия для ведения контента (Telegram, Instagram Reels, Habr, VC.ru)",
+  "scripts": {
+    "dev": "concurrently -n server,client -c blue,magenta \"pnpm --filter @studio/server dev\" \"pnpm --filter @studio/client dev\"",
+    "dev:electron": "concurrently -n server,client,electron -c blue,magenta,green \"pnpm --filter @studio/server dev\" \"pnpm --filter @studio/client dev\" \"wait-on http://127.0.0.1:5173 http://127.0.0.1:3847/api/health && pnpm --filter @studio/electron dev\"",
+    "build": "pnpm --filter @studio/shared build && pnpm --filter @studio/server build && pnpm --filter @studio/client build && pnpm --filter @studio/electron build",
+    "start:server": "pnpm --filter @studio/server start",
+    "start:electron": "pnpm --filter @studio/electron start",
+    "typecheck": "pnpm --filter @studio/shared typecheck && pnpm --filter @studio/server typecheck && pnpm --filter @studio/client typecheck && pnpm --filter @studio/electron typecheck",
+    "test:api": "tsx --test tests/api.test.ts",
+    "test:e2e": "playwright test",
+    "release": "node scripts/release.mjs"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "electron",
+      "esbuild"
+    ]
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0",
+    "concurrently": "^9.1.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "wait-on": "^8.0.3"
+  }
+}

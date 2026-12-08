@@ -1,0 +1,16 @@
+{
+  "name": "@studio/electron",
+  "version": "1.4.0",
+  "private": true,
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -p tsconfig.json && electron .",
+    "start": "tsc -p tsconfig.json && STUDIO_PROD=1 electron .",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "electron": "^35.2.1"
+  }
+}
