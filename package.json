@@ -1,6 +1,6 @@
 {
   "name": "cutdeck",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "license": "MIT",
   "description": "Локальная macOS-студия для ведения контента (Telegram, Instagram Reels, Habr, VC.ru)",
