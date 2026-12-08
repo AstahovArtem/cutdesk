@@ -23,7 +23,9 @@ import type { ArticleIllustrationService } from "../services/articleIllustration
 import type { LinterService } from "../services/linterService.js";
 import type { MemoryService } from "../services/memoryService.js";
 import type { PlanService } from "../services/planService.js";
+import type { ProjectService } from "../services/projectService.js";
 import type { SettingsService } from "../services/settingsService.js";
+import { DEFAULT_PROJECT_ID } from "@studio/shared";
 import { BackgroundAgentManager } from "../services/agent/backgroundTasks.js";
 import {
   buildArticlePrompt,
@@ -40,10 +42,12 @@ const VALID_SCOPES = new Set<ChatScope>([
   "montage",
   "plan",
   "article",
+  "strategy",
 ]);
 
 interface ChatSessionRow {
   id: string;
+  project_id?: string;
   item_id: string | null;
   scope: string;
   provider: string;
@@ -123,6 +127,7 @@ function loadSessionWithMessages(
 
   return {
     id: sessionRow.id,
+    projectId: sessionRow.project_id || DEFAULT_PROJECT_ID,
     itemId: sessionRow.item_id,
     scope: (VALID_SCOPES.has(sessionRow.scope as ChatScope)
       ? sessionRow.scope
@@ -260,8 +265,29 @@ export function createAgentRouter(
   articleAssetService?: ArticleAssetService,
   articleIllustrationService?: ArticleIllustrationService,
   memoryService?: MemoryService,
+  projectService?: ProjectService,
 ): Router {
   const router = Router();
+
+  function buildScopedDocs(projectId?: string, itemId?: string | null, scope?: ChatScope) {
+    const baseDocs = settingsService.getWorkspaceDocs();
+    const item = itemId ? planService.getItem(itemId) : null;
+    const pid = item?.projectId || projectId || DEFAULT_PROJECT_ID;
+    const projectContext = projectService
+      ? scope === "strategy"
+        ? projectService.buildStrategistSystemContext(pid)
+        : projectService.formatProjectContextForPrompt(pid)
+      : "";
+    const campaignContext =
+      projectService && item ? projectService.formatCampaignContextForItem(item) : "";
+    const authorMemory = memoryService ? memoryService.formatForPrompt(pid) : baseDocs.authorMemory;
+    return {
+      ...baseDocs,
+      authorMemory,
+      projectContext,
+      campaignContext,
+    };
+  }
 
   router.get("/jobs", (_req: Request, res: Response) => {
     res.json(backgroundManager.listJobs());
@@ -358,7 +384,7 @@ export function createAgentRouter(
         // Launch detached background pipeline (continues even if user switches tabs!)
         void (async () => {
           try {
-            const docs = settingsService.getWorkspaceDocs();
+            const docs = buildScopedDocs(item.projectId, itemId);
             const pipeCfg = settingsService.getPipelineConfig();
             const targetLen =
               nextRole === "for_you"
@@ -599,7 +625,7 @@ export function createAgentRouter(
 
         void (async () => {
           try {
-            const docs = settingsService.getWorkspaceDocs();
+            const docs = buildScopedDocs(item.projectId, itemId);
             let taskText = "";
             if (mode === "shorter") {
               taskText =
@@ -742,7 +768,7 @@ export function createAgentRouter(
 
         void (async () => {
           try {
-            const docs = settingsService.getWorkspaceDocs();
+            const docs = buildScopedDocs(item.projectId, itemId);
             const prompt = buildTgPrompt(
               "chat",
               [
@@ -895,7 +921,7 @@ export function createAgentRouter(
 
         void (async () => {
           try {
-            const docs = settingsService.getWorkspaceDocs();
+            const docs = buildScopedDocs(item.projectId, itemId);
             const goalGuide =
               nextGoal === "reach"
                 ? [
@@ -1131,7 +1157,7 @@ export function createAgentRouter(
 
         void (async () => {
           try {
-            const docs = settingsService.getWorkspaceDocs();
+            const docs = buildScopedDocs(item.projectId, itemId);
             let task = "";
             if (mode === "shorter") {
               task =
@@ -1247,7 +1273,7 @@ export function createAgentRouter(
 
         void (async () => {
           try {
-            const docs = settingsService.getWorkspaceDocs();
+            const docs = buildScopedDocs(item.projectId, itemId);
             const prompt = buildScriptPrompt(
               "script_hooks",
               [
@@ -1402,7 +1428,7 @@ export function createAgentRouter(
 
         void (async () => {
           try {
-            const docs = settingsService.getWorkspaceDocs();
+            const docs = buildScopedDocs(source.projectId, source.id, targetType === "reel" ? "script" : "tg");
             if (targetType === "reel") {
               const goalLine =
                 targetReelGoal === "reach"
@@ -1576,6 +1602,10 @@ export function createAgentRouter(
         typeof req.query.itemId === "string" && req.query.itemId.trim()
           ? req.query.itemId.trim()
           : null;
+      const projectIdParam =
+        typeof req.query.projectId === "string" && req.query.projectId.trim()
+          ? req.query.projectId.trim()
+          : null;
 
       const clauses: string[] = [];
       const params: string[] = [];
@@ -1592,11 +1622,15 @@ export function createAgentRouter(
         clauses.push("item_id = ?");
         params.push(itemIdParam);
       }
+      if (projectIdParam) {
+        clauses.push("project_id = ?");
+        params.push(projectIdParam);
+      }
 
       const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
       const rows = studioDb.db
         .prepare(
-          `SELECT id, item_id, scope, provider, external_session_id, created_at, updated_at
+          `SELECT id, project_id, item_id, scope, provider, external_session_id, created_at, updated_at
            FROM chat_sessions
            ${whereSql}
            ORDER BY updated_at DESC`
@@ -1612,13 +1646,13 @@ export function createAgentRouter(
 
   router.post("/sessions", (req: Request, res: Response, next: NextFunction) => {
     try {
-      const body = (req.body ?? {}) as { scope?: unknown; itemId?: unknown };
+      const body = (req.body ?? {}) as { scope?: unknown; itemId?: unknown; projectId?: unknown };
       const scope =
         typeof body.scope === "string" ? (body.scope.trim() as ChatScope) : null;
 
       if (!scope || !VALID_SCOPES.has(scope)) {
         res.status(400).json({
-          error: "Поле scope обязательно (inbox | tg | script | montage | plan)",
+          error: "Поле scope обязательно (inbox | tg | script | montage | plan | article | strategy)",
         });
         return;
       }
@@ -1627,6 +1661,10 @@ export function createAgentRouter(
         typeof body.itemId === "string" && body.itemId.trim()
           ? body.itemId.trim()
           : null;
+      const projectId =
+        typeof body.projectId === "string" && body.projectId.trim()
+          ? body.projectId.trim()
+          : DEFAULT_PROJECT_ID;
 
       const id = crypto.randomUUID();
       const now = new Date().toISOString();
@@ -1637,13 +1675,14 @@ export function createAgentRouter(
 
       studioDb.db
         .prepare(
-          `INSERT INTO chat_sessions (id, item_id, scope, provider, external_session_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO chat_sessions (id, project_id, item_id, scope, provider, external_session_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         )
-        .run(id, itemId, scope, providerId, null, now, now);
+        .run(id, projectId, itemId, scope, providerId, null, now, now);
 
       const session: ChatSession = {
         id,
+        projectId,
         itemId,
         scope,
         provider: providerId,
@@ -1689,7 +1728,7 @@ export function createAgentRouter(
         const sessionId = String(req.params.id ?? "").trim();
         const sessionRow = studioDb.db
           .prepare(
-            `SELECT id, item_id, scope, provider, external_session_id, created_at, updated_at
+            `SELECT id, project_id, item_id, scope, provider, external_session_id, created_at, updated_at
              FROM chat_sessions
              WHERE id = ?`
           )
@@ -1784,8 +1823,12 @@ export function createAgentRouter(
           }
         }
 
-        // Build grounded prompt with workspace docs
-        const docs = settingsService.getWorkspaceDocs();
+        // Build grounded prompt with workspace docs, active project passport & campaign chain
+        const docs = buildScopedDocs(
+          sessionRow.project_id || DEFAULT_PROJECT_ID,
+          sessionRow.item_id,
+          scope,
+        );
         let prompt: string;
         if (
           scope === "script" ||
@@ -2034,7 +2077,7 @@ export function createAgentRouter(
 
         void (async () => {
           try {
-            const docs = settingsService.getWorkspaceDocs();
+            const docs = buildScopedDocs(item.projectId, itemId);
             const pipeCfg = settingsService.getPipelineConfig();
             const assets = articleAssetService
               ? articleAssetService.listAssets(itemId)
@@ -2401,7 +2444,7 @@ export function createAgentRouter(
 
         void (async () => {
           try {
-            const docs = settingsService.getWorkspaceDocs();
+            const docs = buildScopedDocs(item.projectId, itemId);
             const assets = articleAssetService
               ? articleAssetService.listAssets(itemId)
               : [];
@@ -2551,7 +2594,7 @@ export function createAgentRouter(
 
         void (async () => {
           try {
-            const docs = settingsService.getWorkspaceDocs();
+            const docs = buildScopedDocs(item.projectId, itemId);
             const platform = item.platform ?? "vc";
             const instruction = [
               "ВАЖНО: НЕ вызывай инструменты и НЕ читай файлы. Верни ТОЛЬКО валидный JSON-массив из 3 объектов.",

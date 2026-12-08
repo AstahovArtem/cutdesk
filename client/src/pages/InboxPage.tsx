@@ -23,6 +23,7 @@ import { api } from "../api/client";
 import { FormatBadge, RoleBadge, TypeBadge } from "../components/StatusBadge";
 
 interface InboxPageProps {
+  projectId: string;
   topics: Topic[];
   items?: ContentItem[];
   onPlanChanged: () => Promise<void>;
@@ -43,6 +44,7 @@ function formatSeconds(sec: number): string {
 }
 
 export function InboxPage({
+  projectId,
   topics,
   items = [],
   onPlanChanged,
@@ -101,7 +103,7 @@ export function InboxPage({
   const loadInbox = useCallback(async () => {
     setLoading(true);
     try {
-      const list = await api.getInbox();
+      const list = await api.getInbox(projectId);
       setEntries(list);
       onInboxCountChange?.(list.filter((e) => e.status === "new").length);
     } catch (err) {
@@ -112,7 +114,7 @@ export function InboxPage({
     } finally {
       setLoading(false);
     }
-  }, [onInboxCountChange]);
+  }, [onInboxCountChange, projectId]);
 
   useEffect(() => {
     void loadInbox();
@@ -229,6 +231,7 @@ export function InboxPage({
     setSaving(true);
     try {
       const created = await api.createInboxEntry({
+        projectId,
         rawText: trimmed,
         source: entrySource,
         audioPath,
@@ -381,7 +384,7 @@ export function InboxPage({
     setWeeklyError(null);
     setWeeklyAddedMap({});
     try {
-      const res = await api.generateWeeklyPlan(weeklyFocus);
+      const res = await api.generateWeeklyPlan(weeklyFocus, projectId);
       setWeeklyIdeas(res.ideas ?? []);
       if (!res.ideas || res.ideas.length === 0) {
         setWeeklyError(
@@ -406,6 +409,7 @@ export function InboxPage({
         topics[0]?.id ??
         "general";
       const created = await api.createItem({
+        projectId,
         title: idea.title,
         type: idea.type,
         topicId: fallbackTopic,

@@ -1484,4 +1484,165 @@ describe("Cutdeck API Integration Tests", () => {
       assert.equal(cancelRes.status, 200);
     });
   });
+
+  describe("Projects, Strategy, Campaigns, Goals, Metrics & AI Strategist", () => {
+    it("isolates projects, supports goals/campaigns/metrics, and applies AI proposed chain to Plan", async () => {
+      // 1. Default project exists with migrated items
+      const listInitial = await api<Array<{ id: string; name: string }>>("/api/projects");
+      assert.equal(listInitial.status, 200);
+      assert.ok(listInitial.data.some((p) => p.id === "default"));
+
+      // 2. Create a second project "Morphogen" with only Telegram + Articles enabled
+      const createProj = await api<{
+        id: string;
+        name: string;
+        enabledChannels: string[];
+      }>("/api/projects", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "Morphogen",
+          emoji: "⚡",
+          color: "#6366f1",
+          audience: "Техлиды и команды",
+          contentTilt: "Практика внедрения ИИ-агентов без хайпа",
+          enabledChannels: ["tg", "article"],
+        }),
+      });
+      assert.equal(createProj.status, 201);
+      const morphogenId = createProj.data.id;
+      assert.deepEqual(createProj.data.enabledChannels, ["tg", "article"]);
+
+      // Project starts with 3 starter pillars and 0 items (fully isolated from default!)
+      const morphPlan = await api<{ topics: Topic[]; items: ContentItem[] }>(
+        `/api/plan?projectId=${encodeURIComponent(morphogenId)}`,
+      );
+      assert.equal(morphPlan.status, 200);
+      assert.equal(morphPlan.data.topics.length, 3);
+      assert.equal(morphPlan.data.items.length, 0);
+
+      // 3. Create Goal for Morphogen
+      const createGoal = await api<{ id: string; title: string; targetValue: number }>(
+        `/api/projects/${morphogenId}/goals`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            title: "15 демо Morphogen с контента",
+            metricLabel: "демо",
+            targetValue: 15,
+            currentValue: 2,
+          }),
+        },
+      );
+      assert.equal(createGoal.status, 201);
+      assert.equal(createGoal.data.targetValue, 15);
+
+      // 4. Propose campaign chain via AI Strategist (mocked JSON)
+      mockState.nextRunTextResponse = JSON.stringify({
+        title: "Запуск агентного режима",
+        objective: "Привести 5 демо за 2 недели",
+        coreMessage: "ИИ-агенты работают предсказуемо, когда у них есть регламент",
+        targetCta: "Запросить демо Morphogen",
+        steps: [
+          {
+            order: 1,
+            title: "Как мы развели агентов по ролям в продакшене",
+            type: "article",
+            platform: "habr",
+            funnelStage: "awareness",
+            campaignRole: "hub",
+            dayOffset: 0,
+            summary: "Ядро-статья с архитектурой",
+          },
+          {
+            order: 2,
+            title: "Главная ошибка при запуске ИИ-агентов в команде",
+            type: "tg",
+            role: "for_you",
+            funnelStage: "trust",
+            campaignRole: "spoke",
+            dayOffset: 2,
+            summary: "Спица-разбор из статьи",
+          },
+          {
+            order: 3,
+            title: "Открываем 5 слотов на пилот Morphogen",
+            type: "tg",
+            role: "diary",
+            funnelStage: "conversion",
+            campaignRole: "spoke",
+            dayOffset: 4,
+            summary: "Мягкий оффер для тёплой базы",
+          },
+        ],
+      });
+
+      const proposeRes = await api<{
+        proposal: { title: string; steps: Array<{ title: string; funnelStage: string }> };
+      }>(`/api/projects/${morphogenId}/strategy/propose-chain`, {
+        method: "POST",
+        body: JSON.stringify({ brief: "Запуск агентного режима", stepsCount: 3 }),
+      });
+      assert.equal(proposeRes.status, 200);
+      assert.equal(proposeRes.data.proposal.title, "Запуск агентного режима");
+      assert.equal(proposeRes.data.proposal.steps.length, 3);
+
+      // 5. Apply proposed campaign to Plan in 1 click
+      const applyRes = await api<{
+        campaign: { id: string; title: string };
+        items: ContentItem[];
+      }>(`/api/projects/${morphogenId}/campaigns/apply-proposal`, {
+        method: "POST",
+        body: JSON.stringify(proposeRes.data.proposal),
+      });
+      assert.equal(applyRes.status, 201);
+      assert.equal(applyRes.data.items.length, 3);
+      assert.equal(applyRes.data.items[0].campaignId, applyRes.data.campaign.id);
+      assert.equal(applyRes.data.items[0].campaignRole, "hub");
+      assert.equal(applyRes.data.items[0].funnelStage, "awareness");
+      assert.equal(applyRes.data.items[2].funnelStage, "conversion");
+
+      // 6. Publish first item & record metrics
+      const firstId = applyRes.data.items[0].id;
+      await api(`/api/plan/items/${firstId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: "published" }),
+      });
+      const metricRes = await api<{ itemId: string; views: number; leads: number; rating: string }>(
+        `/api/projects/${morphogenId}/metrics/${firstId}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            views: 4200,
+            reactions: 85,
+            clicks: 120,
+            leads: 3,
+            rating: "hit",
+            takeaway: "Архитектурные схемы отлично заходят на Хабре",
+          }),
+        },
+      );
+      assert.equal(metricRes.status, 200);
+      assert.equal(metricRes.data.views, 4200);
+      assert.equal(metricRes.data.leads, 3);
+
+      // 7. Strategy summary reflects funnel + metrics
+      const summaryRes = await api<{
+        activeCampaignsCount: number;
+        publishedCount: number;
+        metricsTotals: { views: number; leads: number; hits: number };
+      }>(`/api/projects/${morphogenId}/strategy-summary`);
+      assert.equal(summaryRes.status, 200);
+      assert.equal(summaryRes.data.activeCampaignsCount, 1);
+      assert.equal(summaryRes.data.publishedCount, 1);
+      assert.equal(summaryRes.data.metricsTotals.views, 4200);
+      assert.equal(summaryRes.data.metricsTotals.leads, 3);
+      assert.equal(summaryRes.data.metricsTotals.hits, 1);
+
+      // 8. Delete test project cleanly (leaves default untouched)
+      const delProj = await api<{ ok: boolean }>(`/api/projects/${morphogenId}`, {
+        method: "DELETE",
+      });
+      assert.equal(delProj.status, 200);
+    });
+  });
 });

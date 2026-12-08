@@ -4,11 +4,13 @@ import type {
   ArticleGoal,
   ArticlePlatform,
   ArticlePublishMeta,
+  CampaignRole,
   ContentItem,
   ContentLink,
   ContentStatus,
   ContentType,
   CreateContentItemInput,
+  FunnelStage,
   PostVersion,
   ReelFormat,
   ReelGoal,
@@ -16,6 +18,7 @@ import type {
   Topic,
   UpdateContentItemInput,
 } from "@studio/shared";
+import { DEFAULT_PROJECT_ID, inferFunnelStage } from "@studio/shared";
 import type { StudioDb } from "../db/database.js";
 import { exportDbToPlanJs, importPlanJsIntoDb } from "../db/planSync.js";
 import type { SettingsService } from "./settingsService.js";
@@ -42,6 +45,8 @@ const VALID_FORMATS = new Set<ReelFormat>([
 ]);
 const VALID_PLATFORMS = new Set<ArticlePlatform>(["habr", "vc"]);
 const VALID_ARTICLE_GOALS = new Set<ArticleGoal>(["useful", "case", "native_promo"]);
+const VALID_FUNNEL_STAGES = new Set<FunnelStage>(["awareness", "trust", "conversion"]);
+const VALID_CAMPAIGN_ROLES = new Set<CampaignRole>(["hub", "spoke"]);
 
 const CYRILLIC_MAP: Record<string, string> = {
   а: "a", б: "b", в: "v", г: "g", д: "d", е: "e", ё: "yo", ж: "zh",
@@ -52,14 +57,22 @@ const CYRILLIC_MAP: Record<string, string> = {
 
 interface TopicRow {
   id: string;
+  project_id: string;
   title: string;
   emoji: string;
+  description: string;
+  target_share: number | null;
   sort_order: number;
 }
 
 interface ContentItemRow {
   id: string;
+  project_id: string;
   topic_id: string;
+  campaign_id: string | null;
+  campaign_order: number | null;
+  campaign_role: string | null;
+  funnel_stage: string | null;
   type: string;
   title: string;
   status: string;
@@ -133,25 +146,44 @@ function parsePublishMeta(raw: string | null | undefined): ArticlePublishMeta | 
 function rowToTopic(row: TopicRow): Topic {
   return {
     id: row.id,
+    projectId: row.project_id || DEFAULT_PROJECT_ID,
     title: row.title,
     emoji: row.emoji || "📁",
+    description: row.description || "",
+    targetShare: row.target_share ?? null,
     sortOrder: row.sort_order,
   };
 }
 
 function rowToItem(row: ContentItemRow): ContentItem {
+  const type = row.type as ContentType;
+  const role = (row.role as TgPostRole | null) ?? null;
+  const reelGoal = (row.reel_goal as ReelGoal | null) ?? null;
+  const articleGoal = (row.article_goal as ArticleGoal | null) ?? null;
+  const funnelStage =
+    row.funnel_stage && VALID_FUNNEL_STAGES.has(row.funnel_stage as FunnelStage)
+      ? (row.funnel_stage as FunnelStage)
+      : inferFunnelStage({ type, role, reelGoal, articleGoal });
   return {
     id: row.id,
+    projectId: row.project_id || DEFAULT_PROJECT_ID,
     topicId: row.topic_id,
-    type: row.type as ContentType,
+    campaignId: row.campaign_id ?? null,
+    campaignOrder: row.campaign_order ?? null,
+    campaignRole:
+      row.campaign_role && VALID_CAMPAIGN_ROLES.has(row.campaign_role as CampaignRole)
+        ? (row.campaign_role as CampaignRole)
+        : null,
+    funnelStage,
+    type,
     title: row.title,
     status: row.status as ContentStatus,
-    role: (row.role as TgPostRole | null) ?? null,
-    reelGoal: (row.reel_goal as ReelGoal | null) ?? null,
+    role,
+    reelGoal,
     format: (row.format as ReelFormat | null) ?? null,
     series: row.series ?? "",
     platform: (row.platform as ArticlePlatform | null) ?? null,
-    articleGoal: (row.article_goal as ArticleGoal | null) ?? null,
+    articleGoal,
     hubs: row.hubs ?? "",
     publishMeta: parsePublishMeta(row.publish_meta_json),
     date: row.date ?? null,
@@ -204,20 +236,44 @@ export class PlanService {
     return { imported: true, ...res };
   }
 
-  listPlan(): { topics: Topic[]; items: ContentItem[]; lastSyncedAt: string | null } {
-    const topicRows = this.studioDb.db
-      .prepare("SELECT id, title, emoji, sort_order FROM topics ORDER BY sort_order ASC, id ASC")
-      .all() as unknown as TopicRow[];
+  listPlan(projectId?: string): { topics: Topic[]; items: ContentItem[]; lastSyncedAt: string | null } {
+    const scopeAll = projectId === "all";
+    const resolvedProjectId = !scopeAll && projectId?.trim() ? projectId.trim() : null;
 
-    const itemRows = this.studioDb.db
-      .prepare(
-        `SELECT id, topic_id, type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json, date,
-                body, notes, hook_title, cheat_sheet, shot_notes, caption, links_json,
-                related_item_id, reel_dir, created_at, updated_at
-         FROM content_items
-         ORDER BY updated_at DESC, id ASC`,
-      )
-      .all() as unknown as ContentItemRow[];
+    const topicRows = resolvedProjectId
+      ? (this.studioDb.db
+          .prepare(
+            "SELECT id, project_id, title, emoji, description, target_share, sort_order FROM topics WHERE project_id = ? ORDER BY sort_order ASC, id ASC",
+          )
+          .all(resolvedProjectId) as unknown as TopicRow[])
+      : (this.studioDb.db
+          .prepare(
+            "SELECT id, project_id, title, emoji, description, target_share, sort_order FROM topics ORDER BY sort_order ASC, id ASC",
+          )
+          .all() as unknown as TopicRow[]);
+
+    const itemRows = resolvedProjectId
+      ? (this.studioDb.db
+          .prepare(
+            `SELECT id, project_id, topic_id, campaign_id, campaign_order, campaign_role, funnel_stage,
+                    type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json, date,
+                    body, notes, hook_title, cheat_sheet, shot_notes, caption, links_json,
+                    related_item_id, reel_dir, created_at, updated_at
+             FROM content_items
+             WHERE project_id = ?
+             ORDER BY updated_at DESC, id ASC`,
+          )
+          .all(resolvedProjectId) as unknown as ContentItemRow[])
+      : (this.studioDb.db
+          .prepare(
+            `SELECT id, project_id, topic_id, campaign_id, campaign_order, campaign_role, funnel_stage,
+                    type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json, date,
+                    body, notes, hook_title, cheat_sheet, shot_notes, caption, links_json,
+                    related_item_id, reel_dir, created_at, updated_at
+             FROM content_items
+             ORDER BY updated_at DESC, id ASC`,
+          )
+          .all() as unknown as ContentItemRow[]);
 
     return {
       topics: topicRows.map(rowToTopic),
@@ -229,7 +285,8 @@ export class PlanService {
   getItem(id: string): ContentItem | null {
     const row = this.studioDb.db
       .prepare(
-        `SELECT id, topic_id, type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json, date,
+        `SELECT id, project_id, topic_id, campaign_id, campaign_order, campaign_role, funnel_stage,
+                type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json, date,
                 body, notes, hook_title, cheat_sheet, shot_notes, caption, links_json,
                 related_item_id, reel_dir, created_at, updated_at
          FROM content_items WHERE id = ?`,
@@ -253,12 +310,13 @@ export class PlanService {
     if (!topicId) {
       throw httpError(400, "Поле topicId обязательно");
     }
-    const topicExists = this.studioDb.db
-      .prepare("SELECT 1 FROM topics WHERE id = ?")
-      .get(topicId);
-    if (!topicExists) {
+    const topicRow = this.studioDb.db
+      .prepare("SELECT id, project_id FROM topics WHERE id = ?")
+      .get(topicId) as { id: string; project_id: string } | undefined;
+    if (!topicRow) {
       throw httpError(400, `Тема не найдена: ${topicId}`);
     }
+    const projectId = input.projectId?.trim() || topicRow.project_id || DEFAULT_PROJECT_ID;
 
     const status: ContentStatus = input.status ?? "idea";
     if (!VALID_STATUSES.has(status)) {
@@ -326,17 +384,37 @@ export class PlanService {
           }))
       : [];
 
+    const funnelStage: FunnelStage =
+      input.funnelStage && VALID_FUNNEL_STAGES.has(input.funnelStage)
+        ? input.funnelStage
+        : inferFunnelStage({ type: input.type, role, reelGoal, articleGoal });
+    const campaignId = input.campaignId ? input.campaignId.trim() : null;
+    const campaignOrder =
+      typeof input.campaignOrder === "number" && Number.isFinite(input.campaignOrder)
+        ? Math.floor(input.campaignOrder)
+        : null;
+    const campaignRole: CampaignRole | null =
+      input.campaignRole && VALID_CAMPAIGN_ROLES.has(input.campaignRole)
+        ? input.campaignRole
+        : null;
+
     this.studioDb.db
       .prepare(
         `INSERT INTO content_items (
-           id, topic_id, type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json, date,
+           id, project_id, topic_id, campaign_id, campaign_order, campaign_role, funnel_stage,
+           type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json, date,
            body, notes, hook_title, cheat_sheet, shot_notes, caption, links_json,
            related_item_id, reel_dir, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
+        projectId,
         topicId,
+        campaignId,
+        campaignOrder,
+        campaignRole,
+        funnelStage,
         input.type,
         title,
         status,
@@ -378,7 +456,44 @@ export class PlanService {
     }
 
     const sets: string[] = [];
-    const params: Array<string | null> = [];
+    const params: Array<string | number | null> = [];
+
+    if (input.projectId !== undefined && input.projectId.trim()) {
+      sets.push("project_id = ?");
+      params.push(input.projectId.trim());
+    }
+
+    if (input.campaignId !== undefined) {
+      sets.push("campaign_id = ?");
+      params.push(input.campaignId ? input.campaignId.trim() : null);
+    }
+
+    if (input.campaignOrder !== undefined) {
+      sets.push("campaign_order = ?");
+      params.push(
+        typeof input.campaignOrder === "number" && Number.isFinite(input.campaignOrder)
+          ? Math.floor(input.campaignOrder)
+          : null,
+      );
+    }
+
+    if (input.campaignRole !== undefined) {
+      sets.push("campaign_role = ?");
+      params.push(
+        input.campaignRole && VALID_CAMPAIGN_ROLES.has(input.campaignRole)
+          ? input.campaignRole
+          : null,
+      );
+    }
+
+    if (input.funnelStage !== undefined) {
+      sets.push("funnel_stage = ?");
+      params.push(
+        input.funnelStage && VALID_FUNNEL_STAGES.has(input.funnelStage)
+          ? input.funnelStage
+          : null,
+      );
+    }
 
     if (input.topicId !== undefined) {
       const topicId = input.topicId.trim();
@@ -576,20 +691,37 @@ export class PlanService {
     this.studioDb.db
       .prepare("DELETE FROM article_assets WHERE item_id = ?")
       .run(id);
+    this.studioDb.db
+      .prepare("DELETE FROM content_metrics WHERE item_id = ?")
+      .run(id);
     this.maybeAutoExport();
   }
 
-  createTopic(input: { id?: string; title: string; emoji?: string }): Topic {
+  createTopic(input: {
+    id?: string;
+    projectId?: string;
+    title: string;
+    emoji?: string;
+    description?: string;
+    targetShare?: number | null;
+  }): Topic {
     const title = typeof input.title === "string" ? input.title.trim() : "";
     if (!title) {
       throw httpError(400, "Название темы обязательно");
     }
 
+    const projectId = input.projectId?.trim() || DEFAULT_PROJECT_ID;
     const emoji = typeof input.emoji === "string" && input.emoji.trim() ? input.emoji.trim() : "📁";
+    const description = typeof input.description === "string" ? input.description.trim() : "";
+    const targetShare =
+      typeof input.targetShare === "number" && Number.isFinite(input.targetShare)
+        ? Math.max(0, Math.min(100, Math.round(input.targetShare)))
+        : null;
+
     let id = typeof input.id === "string" ? input.id.trim() : "";
     if (!id) {
       const base = slugify(title, "topic");
-      id = base;
+      id = projectId === DEFAULT_PROJECT_ID ? base : `${projectId}-${base}`;
       while (this.studioDb.db.prepare("SELECT 1 FROM topics WHERE id = ?").get(id)) {
         id = `${base}-${crypto.randomBytes(2).toString("hex")}`;
       }
@@ -601,25 +733,33 @@ export class PlanService {
     }
 
     const maxOrderRow = this.studioDb.db
-      .prepare("SELECT COALESCE(MAX(sort_order), -1) as max_order FROM topics")
-      .get() as { max_order: number };
+      .prepare("SELECT COALESCE(MAX(sort_order), -1) as max_order FROM topics WHERE project_id = ?")
+      .get(projectId) as { max_order: number };
     const sortOrder = (maxOrderRow?.max_order ?? -1) + 1;
 
     this.studioDb.db
-      .prepare("INSERT INTO topics (id, title, emoji, sort_order) VALUES (?, ?, ?, ?)")
-      .run(id, title, emoji, sortOrder);
+      .prepare(
+        "INSERT INTO topics (id, project_id, title, emoji, description, target_share, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(id, projectId, title, emoji, description, targetShare, sortOrder);
 
     this.maybeAutoExport();
 
-    return { id, title, emoji, sortOrder };
+    return { id, projectId, title, emoji, description, targetShare, sortOrder };
   }
 
   updateTopic(
     id: string,
-    input: { title?: string; emoji?: string; sortOrder?: number },
+    input: {
+      title?: string;
+      emoji?: string;
+      description?: string;
+      targetShare?: number | null;
+      sortOrder?: number;
+    },
   ): Topic {
     const existing = this.studioDb.db
-      .prepare("SELECT id, title, emoji, sort_order FROM topics WHERE id = ?")
+      .prepare("SELECT id, project_id, title, emoji, description, target_share, sort_order FROM topics WHERE id = ?")
       .get(id) as TopicRow | undefined;
     if (!existing) {
       throw httpError(404, `Тема не найдена: ${id}`);
@@ -633,21 +773,34 @@ export class PlanService {
 
     const nextEmoji =
       input.emoji !== undefined && input.emoji.trim() ? input.emoji.trim() : existing.emoji;
+    const nextDescription =
+      input.description !== undefined ? input.description.trim() : existing.description || "";
+    const nextTargetShare =
+      input.targetShare !== undefined
+        ? input.targetShare === null
+          ? null
+          : Math.max(0, Math.min(100, Math.round(input.targetShare)))
+        : existing.target_share ?? null;
     const nextSortOrder =
       typeof input.sortOrder === "number" && Number.isFinite(input.sortOrder)
         ? Math.floor(input.sortOrder)
         : existing.sort_order;
 
     this.studioDb.db
-      .prepare("UPDATE topics SET title = ?, emoji = ?, sort_order = ? WHERE id = ?")
-      .run(nextTitle, nextEmoji, nextSortOrder, id);
+      .prepare(
+        "UPDATE topics SET title = ?, emoji = ?, description = ?, target_share = ?, sort_order = ? WHERE id = ?",
+      )
+      .run(nextTitle, nextEmoji, nextDescription, nextTargetShare, nextSortOrder, id);
 
     this.maybeAutoExport();
 
     return {
       id,
+      projectId: existing.project_id || DEFAULT_PROJECT_ID,
       title: nextTitle,
       emoji: nextEmoji,
+      description: nextDescription,
+      targetShare: nextTargetShare,
       sortOrder: nextSortOrder,
     };
   }

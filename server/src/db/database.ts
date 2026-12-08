@@ -28,6 +28,69 @@ export function getDefaultWorkspaceRoot(): string {
 }
 
 const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  emoji TEXT NOT NULL DEFAULT '🚀',
+  color TEXT NOT NULL DEFAULT '#f59e0b',
+  description TEXT NOT NULL DEFAULT '',
+  audience TEXT NOT NULL DEFAULT '',
+  content_tilt TEXT NOT NULL DEFAULT '',
+  tone_of_voice TEXT NOT NULL DEFAULT '',
+  enabled_channels_json TEXT NOT NULL DEFAULT '["tg","reel","article"]',
+  channel_roles_json TEXT NOT NULL DEFAULT '{"reel":"awareness","article":"awareness","tg":"trust"}',
+  cadence_json TEXT NOT NULL DEFAULT '{"tg":{"days":[1,3,5],"time":"10:00"}}',
+  settings_json TEXT NOT NULL DEFAULT '{}',
+  is_archived INTEGER NOT NULL DEFAULT 0,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_goals (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  metric_label TEXT NOT NULL DEFAULT '',
+  target_value REAL NOT NULL DEFAULT 0,
+  current_value REAL NOT NULL DEFAULT 0,
+  deadline TEXT,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS campaigns (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  goal_id TEXT,
+  title TEXT NOT NULL,
+  objective TEXT NOT NULL DEFAULT '',
+  core_message TEXT NOT NULL DEFAULT '',
+  target_cta TEXT NOT NULL DEFAULT '',
+  color TEXT NOT NULL DEFAULT '#6366f1',
+  status TEXT NOT NULL DEFAULT 'active',
+  start_date TEXT,
+  end_date TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS content_metrics (
+  item_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  views INTEGER,
+  reactions INTEGER,
+  comments INTEGER,
+  shares INTEGER,
+  clicks INTEGER,
+  leads INTEGER,
+  rating TEXT,
+  takeaway TEXT NOT NULL DEFAULT '',
+  recorded_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
@@ -186,6 +249,9 @@ CREATE INDEX IF NOT EXISTS idx_post_versions_item_created ON post_versions(item_
 CREATE INDEX IF NOT EXISTS idx_article_assets_item_id ON article_assets(item_id, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_author_memory_cat_updated ON author_memory(category, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_scheduled_tg_posts_status_at ON scheduled_tg_posts(status, scheduled_at ASC);
+CREATE INDEX IF NOT EXISTS idx_project_goals_project ON project_goals(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_campaigns_project ON campaigns(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_content_metrics_project ON content_metrics(project_id, recorded_at DESC);
 `;
 
 export function initDatabase(dbPath?: string, workspaceRoot?: string): StudioDb {
@@ -238,6 +304,128 @@ export function initDatabase(dbPath?: string, workspaceRoot?: string): StudioDb 
   if (!itemCols.has("publish_meta_json")) {
     db.exec("ALTER TABLE content_items ADD COLUMN publish_meta_json TEXT NOT NULL DEFAULT '';");
   }
+  if (!itemCols.has("project_id")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN project_id TEXT NOT NULL DEFAULT 'default';");
+  }
+  if (!itemCols.has("campaign_id")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN campaign_id TEXT;");
+  }
+  if (!itemCols.has("campaign_order")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN campaign_order INTEGER;");
+  }
+  if (!itemCols.has("campaign_role")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN campaign_role TEXT;");
+  }
+  if (!itemCols.has("funnel_stage")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN funnel_stage TEXT;");
+  }
+
+  const topicCols = new Set(
+    (
+      db.prepare("PRAGMA table_info(topics)").all() as Array<{ name: string }>
+    ).map((c) => c.name),
+  );
+  if (!topicCols.has("project_id")) {
+    db.exec("ALTER TABLE topics ADD COLUMN project_id TEXT NOT NULL DEFAULT 'default';");
+  }
+  if (!topicCols.has("description")) {
+    db.exec("ALTER TABLE topics ADD COLUMN description TEXT NOT NULL DEFAULT '';");
+  }
+  if (!topicCols.has("target_share")) {
+    db.exec("ALTER TABLE topics ADD COLUMN target_share INTEGER;");
+  }
+
+  const inboxCols = new Set(
+    (
+      db.prepare("PRAGMA table_info(inbox_entries)").all() as Array<{ name: string }>
+    ).map((c) => c.name),
+  );
+  if (!inboxCols.has("project_id")) {
+    db.exec("ALTER TABLE inbox_entries ADD COLUMN project_id TEXT NOT NULL DEFAULT 'default';");
+  }
+
+  const memCols = new Set(
+    (
+      db.prepare("PRAGMA table_info(author_memory)").all() as Array<{ name: string }>
+    ).map((c) => c.name),
+  );
+  if (!memCols.has("project_id")) {
+    db.exec("ALTER TABLE author_memory ADD COLUMN project_id TEXT NOT NULL DEFAULT 'default';");
+  }
+  if (!memCols.has("is_global")) {
+    db.exec("ALTER TABLE author_memory ADD COLUMN is_global INTEGER NOT NULL DEFAULT 0;");
+  }
+
+  const chatCols = new Set(
+    (
+      db.prepare("PRAGMA table_info(chat_sessions)").all() as Array<{ name: string }>
+    ).map((c) => c.name),
+  );
+  if (!chatCols.has("project_id")) {
+    db.exec("ALTER TABLE chat_sessions ADD COLUMN project_id TEXT NOT NULL DEFAULT 'default';");
+  }
+
+  const schedCols = new Set(
+    (
+      db.prepare("PRAGMA table_info(scheduled_tg_posts)").all() as Array<{ name: string }>
+    ).map((c) => c.name),
+  );
+  if (!schedCols.has("project_id")) {
+    db.exec("ALTER TABLE scheduled_tg_posts ADD COLUMN project_id TEXT NOT NULL DEFAULT 'default';");
+  }
+
+  db.exec("CREATE INDEX IF NOT EXISTS idx_content_items_project ON content_items(project_id, status);");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_content_items_campaign ON content_items(campaign_id, campaign_order);");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_topics_project ON topics(project_id, sort_order);");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_project ON inbox_entries(project_id, created_at DESC);");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_author_memory_project ON author_memory(project_id, is_global);");
+
+  // Ensure default project exists so all legacy data belongs to it seamlessly
+  const projectCountRow = db
+    .prepare("SELECT COUNT(*) AS cnt FROM projects")
+    .get() as { cnt: number };
+  if (projectCountRow.cnt === 0) {
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO projects (
+        id, slug, name, emoji, color, description, audience, content_tilt, tone_of_voice,
+        enabled_channels_json, channel_roles_json, cadence_json, settings_json,
+        is_archived, sort_order, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
+    ).run(
+      "default",
+      "main",
+      "Основной",
+      "🚀",
+      "#f59e0b",
+      "Главный рабочий проект Cutdeck",
+      "",
+      "",
+      "",
+      JSON.stringify(["tg", "reel", "article"]),
+      JSON.stringify({ reel: "awareness", article: "awareness", tg: "trust" }),
+      JSON.stringify({ tg: { days: [1, 3, 5], time: "10:00" } }),
+      JSON.stringify({}),
+      now,
+      now,
+    );
+  }
+
+  // Backfill unified funnel_stage from legacy channel-specific fields
+  db.exec(`
+    UPDATE content_items
+    SET funnel_stage = CASE
+      WHEN type = 'reel' AND reel_goal = 'convert' THEN 'conversion'
+      WHEN type = 'reel' AND reel_goal = 'trust' THEN 'trust'
+      WHEN type = 'reel' THEN 'awareness'
+      WHEN type = 'article' AND article_goal = 'native_promo' THEN 'conversion'
+      WHEN type = 'article' AND article_goal = 'case' THEN 'trust'
+      WHEN type = 'article' THEN 'awareness'
+      WHEN type = 'tg' AND role = 'diary' THEN 'trust'
+      ELSE 'awareness'
+    END
+    WHERE funnel_stage IS NULL OR funnel_stage = '';
+  `);
 
   let closed = false;
   return {

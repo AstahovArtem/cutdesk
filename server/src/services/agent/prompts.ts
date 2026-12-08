@@ -14,6 +14,8 @@ export interface WorkspaceDocs {
   reelDirector: string;
   reelEditor: string;
   authorMemory?: string;
+  projectContext?: string;
+  campaignContext?: string;
 }
 
 const MAX_DOC_CHARS = 14_000;
@@ -58,9 +60,9 @@ export function buildTgPrompt(
   const role = typeof itemContext?.role === "string" ? itemContext.role : null;
   const roleInstruction =
     role === "for_you"
-      ? "Роль поста: **Для вас (охват)** — пост должен быть самодостаточным для незнакомого читателя из алгоритмической ленты Telegram. Добавь короткую контекстную вставку (кто ты / что за продукт, например «делаем с коллегой сервис для фитнес-клубов»), дай реальный практический опыт, цифры или грабли. Без кликбейта и воды."
+      ? "Роль поста: **Для вас (охват)** — пост должен быть самодостаточным для незнакомого читателя из алгоритмической ленты Telegram. Добавь короткую контекстную вставку (кто автор / что за проект из паспорта проекта), дай реальный практический опыт, цифры или грабли. Без кликбейта и воды."
       : role === "diary"
-        ? "Роль поста: **Дневник (для своих)** — живой, личный апдейт по продуктам, мыслям или разработке, который укрепляет доверие с подписчиками канала."
+        ? "Роль поста: **Дневник (для своих)** — живой, личный апдейт по проектам, мыслям или разработке, который укрепляет доверие с подписчиками канала."
         : "Учитывай разницу между опорными постами для алгоритмической ленты «Для вас» (самодостаточный опыт с коротким контекстом для незнакомца) и живыми постами-дневниками «Для своих».";
 
   let actionInstruction = "";
@@ -86,7 +88,17 @@ export function buildTgPrompt(
     ANTI_AI_CORE_RULES,
   ];
 
-  const gemini = clipDoc(docs.geminiMd, 8_000);
+  const projectCtx = clipDoc(docs.projectContext, 4_000);
+  if (projectCtx) {
+    sections.push(projectCtx);
+  }
+
+  const campaignCtx = clipDoc(docs.campaignContext, 2_500);
+  if (campaignCtx) {
+    sections.push(campaignCtx);
+  }
+
+  const gemini = clipDoc(docs.geminiMd, 6_000);
   if (gemini) {
     sections.push(`## Контекст воркспейса (GEMINI.md)\n${gemini}`);
   }
@@ -164,7 +176,17 @@ export function buildScriptPrompt(
     ANTI_AI_CORE_RULES,
   ];
 
-  const gemini = clipDoc(docs.geminiMd, 7_000);
+  const projectCtx = clipDoc(docs.projectContext, 3_500);
+  if (projectCtx) {
+    sections.push(projectCtx);
+  }
+
+  const campaignCtx = clipDoc(docs.campaignContext, 2_500);
+  if (campaignCtx) {
+    sections.push(campaignCtx);
+  }
+
+  const gemini = clipDoc(docs.geminiMd, 6_000);
   if (gemini) {
     sections.push(`## Контекст воркспейса (GEMINI.md)\n${gemini}`);
   }
@@ -338,6 +360,16 @@ export function buildArticlePrompt(
     ANTI_AI_CORE_RULES,
   ];
 
+  const projectCtx = clipDoc(docs.projectContext, 3_500);
+  if (projectCtx) {
+    sections.push(projectCtx);
+  }
+
+  const campaignCtx = clipDoc(docs.campaignContext, 2_500);
+  if (campaignCtx) {
+    sections.push(campaignCtx);
+  }
+
   const gemini = clipDoc(docs.geminiMd, 4_500);
   if (gemini) {
     sections.push(`## Контекст воркспейса (GEMINI.md)\n${gemini}`);
@@ -389,6 +421,8 @@ export function buildChatPrompt(
       "Ты — редактор контент-плана автора. Помогаешь планировать ритм 2–4 поста в неделю, связывать темы-папки, балансировать Telegram, Reels и статьи Habr/VC.ru, находить сильные углы.",
     montage:
       "Ты — монтажёр разговорных рилсов (скилл reel-editor). Помогаешь с настройками reel.json, исправлением субтитров, выбором хук-плашки, темпом склеек и звуком.",
+    strategy:
+      "Ты — контент-стратег и главред проекта (методологии Джо Пулицци, Джастина Уэлша и Росса Симмондса). Помогаешь проектировать контент-воронки (Охват -> Доверие -> Конверсия), собирать цепочки по модели Hub & Spoke, выбирать каналы и оценивать метрики. Если пользователь просит собрать конкретную цепочку/план, кроме короткого объяснения добавь в конце ответа готовый JSON-блок ```json { \"title\": \"...\", \"objective\": \"...\", \"coreMessage\": \"...\", \"targetCta\": \"...\", \"steps\": [{\"order\": 1, \"title\": \"...\", \"type\": \"tg\"|\"reel\"|\"article\", \"funnelStage\": \"awareness\"|\"trust\"|\"conversion\", \"campaignRole\": \"hub\"|\"spoke\", \"dayOffset\": 0, \"summary\": \"...\", \"hookOrDraft\": \"...\", \"cta\": \"...\"}] } ```, чтобы пользователь мог добавить всю цепочку в План в 1 клик.",
     tg: "",
     script: "",
     article: "",
@@ -399,7 +433,12 @@ export function buildChatPrompt(
     ANTI_AI_CORE_RULES,
   ];
 
-  const gemini = clipDoc(docs.geminiMd, 8_000);
+  const projectCtx = clipDoc(docs.projectContext, 6_000);
+  if (projectCtx) {
+    sections.push(projectCtx);
+  }
+
+  const gemini = clipDoc(docs.geminiMd, scope === "strategy" ? 3_500 : 8_000);
   if (gemini) {
     sections.push(`## Контекст воркспейса (GEMINI.md)\n${gemini}`);
   }

@@ -6,11 +6,16 @@ import type {
   ArticleGoal,
   ArticlePlatform,
   AuthorMemoryItem,
+  Campaign,
   ChatAttachment,
   ChatScope,
   ChatSession,
   ContentItem,
+  ContentMetric,
+  CreateCampaignInput,
   CreateContentItemInput,
+  CreateProjectGoalInput,
+  CreateProjectInput,
   InboxEntry,
   IntakeScanCandidate,
   LintResult,
@@ -18,6 +23,9 @@ import type {
   ParsedIdea,
   PipelineConfig,
   PostVersion,
+  Project,
+  ProjectGoal,
+  ProposedCampaign,
   ProviderStatus,
   PublisherDraftResponse,
   PublisherPlatform,
@@ -28,12 +36,17 @@ import type {
   ReelProjectSummary,
   ReelRevision,
   ScheduledTgPost,
+  StrategySummary,
   StudioSettings,
   TelegramPublishResponse,
   TelegramStatusResponse,
   TgPublishMode,
   Topic,
+  UpdateCampaignInput,
   UpdateContentItemInput,
+  UpdateProjectGoalInput,
+  UpdateProjectInput,
+  UpsertContentMetricInput,
   VcCommentsPolicy,
 } from "@studio/shared";
 
@@ -212,10 +225,133 @@ export const api = {
       body: JSON.stringify({ path: targetPath }),
     }),
 
-  // --- Content Plan ---
-  getPlan: () => request<PlanResponse>("/api/plan"),
+  // --- Projects, Strategy, Campaigns, Goals & Metrics ---
+  getProjects: (includeArchived = false) =>
+    request<Project[]>(`/api/projects${includeArchived ? "?includeArchived=1" : ""}`),
 
-  createTopic: (input: { id?: string; title: string; emoji?: string }) =>
+  createProject: (input: CreateProjectInput) =>
+    request<Project>("/api/projects", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  updateProject: (id: string, patch: UpdateProjectInput) =>
+    request<Project>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  deleteProject: (id: string) =>
+    request<{ ok: true }>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  getStrategySummary: (projectId: string) =>
+    request<StrategySummary>(
+      `/api/projects/${encodeURIComponent(projectId)}/strategy-summary`,
+    ),
+
+  getProjectGoals: (projectId: string) =>
+    request<ProjectGoal[]>(`/api/projects/${encodeURIComponent(projectId)}/goals`),
+
+  createProjectGoal: (projectId: string, input: CreateProjectGoalInput) =>
+    request<ProjectGoal>(`/api/projects/${encodeURIComponent(projectId)}/goals`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  updateProjectGoal: (projectId: string, goalId: string, patch: UpdateProjectGoalInput) =>
+    request<ProjectGoal>(
+      `/api/projects/${encodeURIComponent(projectId)}/goals/${encodeURIComponent(goalId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    ),
+
+  deleteProjectGoal: (projectId: string, goalId: string) =>
+    request<{ ok: true }>(
+      `/api/projects/${encodeURIComponent(projectId)}/goals/${encodeURIComponent(goalId)}`,
+      { method: "DELETE" },
+    ),
+
+  getCampaigns: (projectId: string) =>
+    request<Campaign[]>(`/api/projects/${encodeURIComponent(projectId)}/campaigns`),
+
+  createCampaign: (projectId: string, input: CreateCampaignInput) =>
+    request<Campaign>(`/api/projects/${encodeURIComponent(projectId)}/campaigns`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  updateCampaign: (projectId: string, campaignId: string, patch: UpdateCampaignInput) =>
+    request<Campaign>(
+      `/api/projects/${encodeURIComponent(projectId)}/campaigns/${encodeURIComponent(campaignId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    ),
+
+  deleteCampaign: (projectId: string, campaignId: string) =>
+    request<{ ok: true }>(
+      `/api/projects/${encodeURIComponent(projectId)}/campaigns/${encodeURIComponent(campaignId)}`,
+      { method: "DELETE" },
+    ),
+
+  applyProposedCampaign: (projectId: string, proposal: ProposedCampaign) =>
+    request<{ campaign: Campaign; items: ContentItem[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/campaigns/apply-proposal`,
+      {
+        method: "POST",
+        body: JSON.stringify(proposal),
+      },
+    ),
+
+  getMetrics: (projectId: string) =>
+    request<ContentMetric[]>(`/api/projects/${encodeURIComponent(projectId)}/metrics`),
+
+  upsertMetric: (projectId: string, itemId: string, input: UpsertContentMetricInput) =>
+    request<ContentMetric>(
+      `/api/projects/${encodeURIComponent(projectId)}/metrics/${encodeURIComponent(itemId)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(input),
+      },
+    ),
+
+  proposeCampaignWithAi: (
+    projectId: string,
+    payload: { brief: string; goalId?: string | null; stepsCount?: number },
+  ) =>
+    request<{ proposal: ProposedCampaign; rawResponse: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/strategy/propose-chain`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  reviewMetricsWithAi: (projectId: string) =>
+    request<{ review: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/strategy/review-metrics`,
+      { method: "POST" },
+    ),
+
+  // --- Content Plan ---
+  getPlan: (projectId?: string) =>
+    request<PlanResponse>(
+      `/api/plan${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`,
+    ),
+
+  createTopic: (input: {
+    id?: string;
+    projectId?: string;
+    title: string;
+    emoji?: string;
+    description?: string;
+    targetShare?: number | null;
+  }) =>
     request<Topic>("/api/plan/topics", {
       method: "POST",
       body: JSON.stringify(input),
@@ -223,7 +359,13 @@ export const api = {
 
   updateTopic: (
     id: string,
-    patch: { title?: string; emoji?: string; sortOrder?: number },
+    patch: {
+      title?: string;
+      emoji?: string;
+      description?: string;
+      targetShare?: number | null;
+      sortOrder?: number;
+    },
   ) =>
     request<Topic>(`/api/plan/topics/${encodeURIComponent(id)}`, {
       method: "PATCH",
@@ -295,9 +437,13 @@ export const api = {
     }),
 
   // --- Inbox & Voice ---
-  getInbox: () => request<InboxEntry[]>("/api/inbox"),
+  getInbox: (projectId?: string) =>
+    request<InboxEntry[]>(
+      `/api/inbox${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`,
+    ),
 
   createInboxEntry: (input: {
+    projectId?: string;
     rawText: string;
     source?: "text" | "voice";
     audioPath?: string;
@@ -364,10 +510,13 @@ export const api = {
       { method: "POST" },
     ),
 
-  generateWeeklyPlan: (focus?: string) =>
+  generateWeeklyPlan: (focus?: string, projectId?: string) =>
     request<WeeklyPlanResponse>("/api/inbox/weekly-plan", {
       method: "POST",
-      body: JSON.stringify({ focus: focus?.trim() || undefined }),
+      body: JSON.stringify({
+        focus: focus?.trim() || undefined,
+        projectId: projectId || undefined,
+      }),
     }),
 
   // --- AI Agent ---
@@ -487,18 +636,19 @@ export const api = {
       { method: "POST" },
     ),
 
-  getAgentSessions: (scope?: ChatScope, itemId?: string) => {
+  getAgentSessions: (scope?: ChatScope, itemId?: string, projectId?: string) => {
     const params = new URLSearchParams();
     if (scope) params.set("scope", scope);
     if (itemId) params.set("itemId", itemId);
+    if (projectId) params.set("projectId", projectId);
     const qs = params.toString();
     return request<ChatSession[]>(`/api/agent/sessions${qs ? `?${qs}` : ""}`);
   },
 
-  createAgentSession: (scope: ChatScope, itemId?: string) =>
+  createAgentSession: (scope: ChatScope, itemId?: string, projectId?: string) =>
     request<ChatSession>("/api/agent/sessions", {
       method: "POST",
-      body: JSON.stringify({ scope, itemId }),
+      body: JSON.stringify({ scope, itemId, projectId }),
     }),
 
   deleteAgentSession: (id: string) =>

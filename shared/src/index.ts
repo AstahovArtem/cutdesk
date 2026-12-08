@@ -1,5 +1,272 @@
 export type ContentType = "tg" | "reel" | "article";
 
+export type FunnelStage = "awareness" | "trust" | "conversion";
+
+export type CampaignRole = "hub" | "spoke";
+
+export type CampaignStatus = "draft" | "active" | "completed" | "archived";
+
+export type GoalStatus = "active" | "achieved" | "paused";
+
+export type ContentMetricRating = "hit" | "ok" | "miss";
+
+export const DEFAULT_PROJECT_ID = "default";
+
+export const FUNNEL_STAGE_LABELS: Record<FunnelStage, string> = {
+  awareness: "Охват",
+  trust: "Доверие",
+  conversion: "Конверсия",
+};
+
+export const FUNNEL_STAGE_SHORT: Record<FunnelStage, string> = {
+  awareness: "Охват",
+  trust: "Доверие",
+  conversion: "Конверсия",
+};
+
+export const CAMPAIGN_ROLE_LABELS: Record<CampaignRole, string> = {
+  hub: "Ядро",
+  spoke: "Спица",
+};
+
+export const CAMPAIGN_STATUS_LABELS: Record<CampaignStatus, string> = {
+  draft: "Черновик",
+  active: "Активна",
+  completed: "Завершена",
+  archived: "Архив",
+};
+
+export const CHANNEL_LABELS: Record<ContentType, string> = {
+  tg: "Telegram",
+  reel: "Reels",
+  article: "Статьи",
+};
+
+export const CONTENT_METRIC_RATING_LABELS: Record<ContentMetricRating, string> = {
+  hit: "Зашло",
+  ok: "Норм",
+  miss: "Мимо",
+};
+
+export type ProjectChannelRoles = Partial<Record<ContentType, FunnelStage>>;
+
+export interface ProjectChannelCadence {
+  days: number[]; // 1=Mon .. 7=Sun
+  time?: string;  // "10:00"
+}
+
+export type ProjectCadence = Partial<Record<ContentType, ProjectChannelCadence>>;
+
+export interface ProjectSettings {
+  tgChannel?: string;
+  tgBotToken?: string;
+  reelsDir?: string;
+  seriesPresets?: string[];
+  styleNotes?: string;
+}
+
+export interface Project {
+  id: string;
+  slug: string;
+  name: string;
+  emoji: string;
+  color: string;
+  description: string;
+  audience: string;
+  contentTilt: string;
+  toneOfVoice: string;
+  enabledChannels: ContentType[];
+  channelRoles: ProjectChannelRoles;
+  cadence: ProjectCadence;
+  settings: ProjectSettings;
+  isArchived: boolean;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateProjectInput {
+  id?: string;
+  slug?: string;
+  name: string;
+  emoji?: string;
+  color?: string;
+  description?: string;
+  audience?: string;
+  contentTilt?: string;
+  toneOfVoice?: string;
+  enabledChannels?: ContentType[];
+  channelRoles?: ProjectChannelRoles;
+  cadence?: ProjectCadence;
+  settings?: ProjectSettings;
+  starterPillars?: Array<{ title: string; emoji?: string; description?: string; targetShare?: number }>;
+}
+
+export interface UpdateProjectInput {
+  name?: string;
+  emoji?: string;
+  color?: string;
+  description?: string;
+  audience?: string;
+  contentTilt?: string;
+  toneOfVoice?: string;
+  enabledChannels?: ContentType[];
+  channelRoles?: ProjectChannelRoles;
+  cadence?: ProjectCadence;
+  settings?: ProjectSettings;
+  isArchived?: boolean;
+  sortOrder?: number;
+}
+
+export interface ProjectGoal {
+  id: string;
+  projectId: string;
+  title: string;
+  metricLabel: string;
+  targetValue: number;
+  currentValue: number;
+  deadline?: string | null;
+  status: GoalStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateProjectGoalInput {
+  title: string;
+  metricLabel?: string;
+  targetValue?: number;
+  currentValue?: number;
+  deadline?: string | null;
+  status?: GoalStatus;
+}
+
+export interface UpdateProjectGoalInput {
+  title?: string;
+  metricLabel?: string;
+  targetValue?: number;
+  currentValue?: number;
+  deadline?: string | null;
+  status?: GoalStatus;
+}
+
+export interface Campaign {
+  id: string;
+  projectId: string;
+  goalId?: string | null;
+  title: string;
+  objective: string;
+  coreMessage: string;
+  targetCta: string;
+  color: string;
+  status: CampaignStatus;
+  startDate?: string | null;
+  endDate?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateCampaignInput {
+  goalId?: string | null;
+  title: string;
+  objective?: string;
+  coreMessage?: string;
+  targetCta?: string;
+  color?: string;
+  status?: CampaignStatus;
+  startDate?: string | null;
+  endDate?: string | null;
+}
+
+export interface UpdateCampaignInput {
+  goalId?: string | null;
+  title?: string;
+  objective?: string;
+  coreMessage?: string;
+  targetCta?: string;
+  color?: string;
+  status?: CampaignStatus;
+  startDate?: string | null;
+  endDate?: string | null;
+}
+
+export interface ContentMetric {
+  itemId: string;
+  projectId: string;
+  views?: number | null;
+  reactions?: number | null;
+  comments?: number | null;
+  shares?: number | null;
+  clicks?: number | null;
+  leads?: number | null;
+  rating?: ContentMetricRating | null;
+  takeaway: string;
+  recordedAt: string;
+}
+
+export interface UpsertContentMetricInput {
+  views?: number | null;
+  reactions?: number | null;
+  comments?: number | null;
+  shares?: number | null;
+  clicks?: number | null;
+  leads?: number | null;
+  rating?: ContentMetricRating | null;
+  takeaway?: string;
+}
+
+export interface ProposedCampaignStep {
+  order: number;
+  title: string;
+  type: ContentType;
+  funnelStage: FunnelStage;
+  campaignRole: CampaignRole;
+  topicId?: string;
+  dayOffset?: number;
+  date?: string | null;
+  platform?: ArticlePlatform | null;
+  role?: TgPostRole | null;
+  format?: ReelFormat | null;
+  summary: string;
+  hookOrDraft?: string;
+  cta?: string;
+}
+
+export interface ProposedCampaign {
+  title: string;
+  objective: string;
+  coreMessage: string;
+  targetCta: string;
+  color?: string;
+  goalId?: string | null;
+  steps: ProposedCampaignStep[];
+}
+
+export interface StrategySummary {
+  projectId: string;
+  funnelCounts: Record<FunnelStage, number>;
+  channelCounts: Record<ContentType, number>;
+  pillarStats: Array<{
+    topicId: string;
+    title: string;
+    emoji: string;
+    targetShare: number | null;
+    activeCount: number;
+    publishedCount: number;
+  }>;
+  activeCampaignsCount: number;
+  orphanActiveItemsCount: number;
+  publishedCount: number;
+  metricsTotals: {
+    trackedItems: number;
+    views: number;
+    reactions: number;
+    clicks: number;
+    leads: number;
+    hits: number;
+  };
+  hints: string[];
+}
+
 export type ArticlePlatform = "habr" | "vc";
 
 export type ArticleGoal = "useful" | "case" | "native_promo";
@@ -119,6 +386,8 @@ export const MEMORY_CATEGORY_LABELS: Record<MemoryCategory, string> = {
 
 export interface AuthorMemoryItem {
   id: string;
+  projectId: string;
+  isGlobal: boolean;
   category: MemoryCategory;
   key: string;
   value: string;
@@ -163,14 +432,22 @@ export interface ContentLink {
 
 export interface Topic {
   id: string;
+  projectId: string;
   title: string;
   emoji: string;
+  description?: string;
+  targetShare?: number | null;
   sortOrder: number;
 }
 
 export interface ContentItem {
   id: string;
+  projectId: string;
   topicId: string;
+  campaignId?: string | null;
+  campaignOrder?: number | null;
+  campaignRole?: CampaignRole | null;
+  funnelStage?: FunnelStage | null;
   type: ContentType;
   title: string;
   status: ContentStatus;
@@ -198,7 +475,12 @@ export interface ContentItem {
 
 export interface CreateContentItemInput {
   id?: string;
+  projectId?: string;
   topicId: string;
+  campaignId?: string | null;
+  campaignOrder?: number | null;
+  campaignRole?: CampaignRole | null;
+  funnelStage?: FunnelStage | null;
   type: ContentType;
   title: string;
   status?: ContentStatus;
@@ -223,7 +505,12 @@ export interface CreateContentItemInput {
 }
 
 export interface UpdateContentItemInput {
+  projectId?: string;
   topicId?: string;
+  campaignId?: string | null;
+  campaignOrder?: number | null;
+  campaignRole?: CampaignRole | null;
+  funnelStage?: FunnelStage | null;
   type?: ContentType;
   title?: string;
   status?: ContentStatus;
@@ -360,6 +647,7 @@ export interface ParsedIdea {
 
 export interface InboxEntry {
   id: string;
+  projectId: string;
   rawText: string;
   source: "text" | "voice";
   audioPath?: string | null;
@@ -369,7 +657,7 @@ export interface InboxEntry {
 }
 
 // --- AI Agent Chat ---
-export type ChatScope = "inbox" | "tg" | "script" | "montage" | "plan" | "article";
+export type ChatScope = "inbox" | "tg" | "script" | "montage" | "plan" | "article" | "strategy";
 
 export interface ChatAttachment {
   kind: "image" | "file";
@@ -388,6 +676,7 @@ export interface ChatMessage {
 
 export interface ChatSession {
   id: string;
+  projectId?: string;
   itemId?: string | null;
   scope: ChatScope;
   provider: string;
@@ -458,7 +747,9 @@ export interface AgentBackgroundJob {
     | "article_publish_meta"
     | "article_illustrations"
     | "repurpose"
-    | "inbox";
+    | "inbox"
+    | "strategy_chain"
+    | "strategy_review";
   itemId?: string | null;
   resultItemId?: string | null;
   sessionId?: string | null;
@@ -719,3 +1010,37 @@ export const HABR_AUDIENCES: string[] = [
 ];
 
 export const SPEECH_RATE_WPS = 2.4;
+
+export const CHANNEL_STATUSES: Record<ContentType, ContentStatus[]> = {
+  tg: ["idea", "draft", "scheduled", "published"],
+  reel: ["idea", "script", "filmed", "edited", "scheduled", "published"],
+  article: ["idea", "draft", "moderation", "scheduled", "published"],
+};
+
+export function inferFunnelStage(item: {
+  type: ContentType;
+  funnelStage?: FunnelStage | null;
+  role?: TgPostRole | null;
+  reelGoal?: ReelGoal | null;
+  articleGoal?: ArticleGoal | null;
+}): FunnelStage {
+  if (
+    item.funnelStage === "awareness" ||
+    item.funnelStage === "trust" ||
+    item.funnelStage === "conversion"
+  ) {
+    return item.funnelStage;
+  }
+  if (item.type === "reel") {
+    if (item.reelGoal === "convert") return "conversion";
+    if (item.reelGoal === "trust") return "trust";
+    return "awareness";
+  }
+  if (item.type === "article") {
+    if (item.articleGoal === "native_promo") return "conversion";
+    if (item.articleGoal === "case") return "trust";
+    return "awareness";
+  }
+  if (item.role === "diary") return "trust";
+  return "awareness";
+}

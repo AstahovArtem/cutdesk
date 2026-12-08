@@ -652,6 +652,62 @@ test.describe("Cutdeck Studio E2E (5-tab Conveyor Architecture)", () => {
     await expect(editor).toHaveValue(/pasted-shot\.png/);
   });
 
+  test("6b. Cutdeck 2.0: Project Switcher, dynamic channels, Strategy page, Goals & Content Chains", async ({
+    page,
+  }) => {
+    await page.goto(BASE_URL);
+    await expect(page.getByTestId("project-switcher-btn")).toBeVisible();
+    await expect(page.getByTestId("nav-strategy")).toBeVisible();
+
+    // Open Project Switcher -> Create new project "Morphogen" without Reels
+    await page.getByTestId("project-switcher-btn").click();
+    await expect(page.getByTestId("project-switcher-menu")).toBeVisible();
+    await page.getByTestId("project-create-btn").click();
+    await expect(page.getByTestId("project-modal")).toBeVisible();
+
+    await page.getByTestId("project-name-input").fill("Morphogen");
+    // Disable Reels channel for Morphogen
+    await page.getByTestId("project-channel-toggle-reel").click();
+    await page.getByTestId("project-save-btn").click();
+
+    // Switched automatically to Morphogen Strategy page, and Reels tab is hidden in sidebar!
+    await expect(page.getByTestId("strategy-page")).toBeVisible();
+    await expect(page.getByTestId("nav-tg")).toBeVisible();
+    await expect(page.getByTestId("nav-articles")).toBeVisible();
+    await expect(page.getByTestId("nav-reels")).toHaveCount(0);
+
+    // Add a Goal
+    await page.getByTestId("strategy-add-goal-btn").click();
+    await page.getByTestId("goal-title-input").fill("10 демо с Хабра и ТГ");
+    await page.getByTestId("goal-submit-btn").click();
+    await expect(page.getByText("10 демо с Хабра и ТГ")).toBeVisible();
+
+    // Switch to Chains tab & create a Campaign
+    await page.getByTestId("strategy-tab-chains").click();
+    await page.getByTestId("strategy-new-campaign-btn").click();
+    await page.getByTestId("campaign-title-input").fill("Запуск Morphogen v2");
+    await page.getByTestId("campaign-submit-btn").click();
+    await expect(page.getByText("Запуск Morphogen v2")).toBeVisible();
+
+    // Go to Plan -> verify clean 4-column unified Kanban + Chains view
+    await page.getByTestId("nav-plan").click();
+    await expect(page.getByTestId("kanban-col-idea")).toBeVisible();
+    await expect(page.getByTestId("kanban-col-in_progress")).toBeVisible();
+    await expect(page.getByTestId("kanban-col-ready")).toBeVisible();
+    await expect(page.getByTestId("kanban-col-scheduled")).toBeVisible();
+
+    await page.getByTestId("plan-view-chains").click();
+    await expect(page.getByTestId("chains-view")).toBeVisible();
+    await expect(
+      page.getByTestId("chains-view").getByText("Запуск Morphogen v2"),
+    ).toBeVisible();
+
+    // Switch back to default project -> Reels tab reappears and original cards are isolated & intact
+    await page.getByTestId("project-switcher-btn").click();
+    await page.getByTestId("project-option-default").click();
+    await expect(page.getByTestId("nav-reels")).toBeVisible();
+  });
+
   test("7. Zero console errors, page errors, and unexpected HTTP 4xx/5xx across entire session", async () => {
     expect(consoleErrors, `Console errors: ${consoleErrors.join(" | ")}`).toEqual([]);
     expect(pageErrors, `Page errors: ${pageErrors.join(" | ")}`).toEqual([]);

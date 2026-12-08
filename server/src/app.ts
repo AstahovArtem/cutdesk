@@ -10,6 +10,7 @@ import { createInboxRouter } from "./routes/inbox.js";
 import { createLinterRouter } from "./routes/linter.js";
 import { createMemoryRouter } from "./routes/memory.js";
 import { createPlanRouter } from "./routes/plan.js";
+import { createProjectsRouter } from "./routes/projects.js";
 import { createPublisherRouter } from "./routes/publisher.js";
 import { createReelsRouter } from "./routes/reels.js";
 import { createSettingsRouter } from "./routes/settings.js";
@@ -22,6 +23,7 @@ import { InboxService, type AgentRegistryLike } from "./services/inboxService.js
 import { LinterService } from "./services/linterService.js";
 import { MemoryService } from "./services/memoryService.js";
 import { PlanService } from "./services/planService.js";
+import { ProjectService } from "./services/projectService.js";
 import { PublisherService } from "./services/publisherService.js";
 import { ReelService } from "./services/reelService.js";
 import { SettingsService } from "./services/settingsService.js";
@@ -83,6 +85,12 @@ export function createApp(options?: CreateAppOptions): StudioAppInstance {
   const agentRegistry = (options?.agentRegistryOverride ??
     createAgentRegistry(studioDb, settingsService)) as AgentRegistry;
   const memoryService = new MemoryService(studioDb, agentRegistry);
+  const projectService = new ProjectService(
+    studioDb,
+    planService,
+    memoryService,
+    agentRegistry,
+  );
   const articleIllustrationService = new ArticleIllustrationService(
     agentRegistry,
     articleAssetService,
@@ -122,6 +130,7 @@ export function createApp(options?: CreateAppOptions): StudioAppInstance {
   });
 
   app.use("/api/settings", createSettingsRouter(settingsService));
+  app.use("/api/projects", createProjectsRouter(projectService));
   app.use("/api/plan", createPlanRouter(planService));
   app.use("/api/linter", createLinterRouter(linterService));
   app.use("/api/memory", createMemoryRouter(memoryService));
@@ -144,6 +153,7 @@ export function createApp(options?: CreateAppOptions): StudioAppInstance {
       articleAssetService,
       articleIllustrationService,
       memoryService,
+      projectService,
     ),
   );
   app.use("/api/reels", createReelsRouter(reelService));

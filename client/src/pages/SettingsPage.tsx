@@ -114,10 +114,11 @@ const AGY_INSTALL_CMD = "curl -fsSL https://antigravity.google/cli/install.sh | 
 const CODEX_INSTALL_CMD = "npm install -g @openai/codex && codex login";
 
 export interface SettingsPageProps {
+  projectId?: string;
   onSettingsChanged?: () => void;
 }
 
-export function SettingsPage({ onSettingsChanged }: SettingsPageProps) {
+export function SettingsPage({ projectId, onSettingsChanged }: SettingsPageProps) {
   const [loading, setLoading] = useState(true);
 
   // Settings form
@@ -203,7 +204,9 @@ export function SettingsPage({ onSettingsChanged }: SettingsPageProps) {
         apiJson<WorkspaceDocs>("/api/settings/docs").catch(() => null),
         apiJson<AgentRunLog[]>("/api/settings/agent-runs").catch(() => []),
         apiJson<PipelineConfig>("/api/settings/pipeline").catch(() => null),
-        apiJson<{ items: AuthorMemoryItem[] }>("/api/memory").catch(() => ({ items: [] })),
+        apiJson<{ items: AuthorMemoryItem[] }>(
+          `/api/memory${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`,
+        ).catch(() => ({ items: [] })),
         apiJson<TelegramStatusResponse>("/api/telegram/status").catch(() => null),
       ]);
 
@@ -1267,6 +1270,7 @@ export function SettingsPage({ onSettingsChanged }: SettingsPageProps) {
                 void apiJson<{ items: AuthorMemoryItem[] }>("/api/memory", {
                   method: "POST",
                   body: JSON.stringify({
+                    projectId,
                     category: newMemCat,
                     key: newMemKey.trim(),
                     value: newMemValue.trim(),
@@ -1296,6 +1300,7 @@ export function SettingsPage({ onSettingsChanged }: SettingsPageProps) {
               void apiJson<{ items: AuthorMemoryItem[] }>("/api/memory", {
                 method: "POST",
                 body: JSON.stringify({
+                  projectId,
                   category: newMemCat,
                   key: newMemKey.trim(),
                   value: newMemValue.trim(),

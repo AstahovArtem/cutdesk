@@ -1,8 +1,10 @@
 import type {
   ArticleGoal,
   ArticlePlatform,
+  CampaignRole,
   ContentStatus,
   ContentType,
+  FunnelStage,
   ReelFormat,
   ReelGoal,
   TgPostRole,
@@ -10,7 +12,10 @@ import type {
 import {
   ARTICLE_GOAL_SHORT,
   ARTICLE_PLATFORM_LABELS,
+  CAMPAIGN_ROLE_LABELS,
+  CHANNEL_STATUSES,
   CONTENT_STATUS_LABELS,
+  FUNNEL_STAGE_SHORT,
   REEL_FORMAT_LABELS,
   REEL_GOAL_SHORT,
   TG_ROLE_LABELS,
@@ -52,6 +57,7 @@ const STATUS_DOTS: Record<ContentStatus, string> = {
 
 interface StatusBadgeProps {
   status: ContentStatus;
+  type?: ContentType;
   onChange?: (next: ContentStatus) => void;
   size?: "xs" | "sm";
   testId?: string;
@@ -59,12 +65,17 @@ interface StatusBadgeProps {
 
 export function StatusBadge({
   status,
+  type,
   onChange,
   size = "xs",
   testId,
 }: StatusBadgeProps) {
   const sizeClass =
     size === "sm" ? "text-xs px-2.5 py-1" : "text-[11px] px-2 py-0.5";
+
+  const allowedStatuses = type
+    ? Array.from(new Set([...CHANNEL_STATUSES[type], status]))
+    : ALL_STATUSES;
 
   if (onChange) {
     return (
@@ -80,7 +91,7 @@ export function StatusBadge({
           onChange={(e) => onChange(e.target.value as ContentStatus)}
           className="bg-transparent text-inherit outline-none cursor-pointer pr-0.5"
         >
-          {ALL_STATUSES.map((st) => (
+          {allowedStatuses.map((st) => (
             <option key={st} value={st} className="bg-[#131e33] text-slate-100">
               {CONTENT_STATUS_LABELS[st]}
             </option>
@@ -135,6 +146,45 @@ export function TypeBadge({
     <span className="inline-flex items-center gap-1 rounded-md bg-fuchsia-500/15 border border-fuchsia-500/30 px-1.5 py-0.5 text-[11px] font-medium text-fuchsia-300">
       <Clapperboard className="h-3 w-3" />
       Рилс
+    </span>
+  );
+}
+
+const FUNNEL_STYLES: Record<FunnelStage, string> = {
+  awareness: "bg-emerald-500/15 border-emerald-500/30 text-emerald-300",
+  trust: "bg-violet-500/15 border-violet-500/30 text-violet-300",
+  conversion: "bg-amber-500/15 border-amber-500/35 text-amber-300",
+};
+
+const FUNNEL_DOTS: Record<FunnelStage, string> = {
+  awareness: "bg-emerald-400",
+  trust: "bg-violet-400",
+  conversion: "bg-amber-400",
+};
+
+export function FunnelStageBadge({ stage }: { stage?: FunnelStage | null }) {
+  if (!stage) return null;
+  return (
+    <span
+      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium ${FUNNEL_STYLES[stage]}`}
+    >
+      <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${FUNNEL_DOTS[stage]}`} />
+      {FUNNEL_STAGE_SHORT[stage]}
+    </span>
+  );
+}
+
+export function CampaignRoleBadge({ role }: { role?: CampaignRole | null }) {
+  if (!role) return null;
+  return (
+    <span
+      className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${
+        role === "hub"
+          ? "bg-indigo-500/20 border-indigo-400/40 text-indigo-200"
+          : "bg-white/[0.05] border-white/[0.1] text-slate-300"
+      }`}
+    >
+      {CAMPAIGN_ROLE_LABELS[role]}
     </span>
   );
 }

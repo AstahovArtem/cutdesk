@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ContentItem } from "@studio/shared";
+import type { ContentItem, Project } from "@studio/shared";
 import { CONTENT_STATUS_LABELS } from "@studio/shared";
 import {
   BookOpen,
   CalendarDays,
   Clapperboard,
+  Compass,
+  FolderKanban,
   Inbox,
   Plus,
   Search,
@@ -17,6 +19,9 @@ interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
   items: ContentItem[];
+  projects?: Project[];
+  activeProjectId?: string;
+  onSelectProject?: (projectId: string) => void;
   onSelectTab: (tab: StudioTab) => void;
   onOpenItem: (item: ContentItem) => void;
   onCreateQuick: (type: "tg" | "reel" | "article") => void;
@@ -24,7 +29,7 @@ interface CommandPaletteProps {
 
 interface PaletteEntry {
   id: string;
-  group: "Действия" | "Разделы" | "Материалы";
+  group: "Действия" | "Проекты" | "Разделы" | "Материалы";
   title: string;
   meta?: string;
   icon: typeof Search;
@@ -36,6 +41,9 @@ export function CommandPalette({
   open,
   onClose,
   items,
+  projects = [],
+  activeProjectId,
+  onSelectProject,
   onSelectTab,
   onOpenItem,
   onCreateQuick,
@@ -80,7 +88,28 @@ export function CommandPalette({
       },
     ];
 
+    const projectEntries: PaletteEntry[] =
+      onSelectProject && projects.length > 1
+        ? projects.map((p) => ({
+            id: `proj-${p.id}`,
+            group: "Проекты" as const,
+            title: `${p.emoji} ${p.name}`,
+            meta: p.id === activeProjectId ? "Текущий" : "Переключить",
+            icon: FolderKanban,
+            accent: "text-amber-400",
+            run: () => onSelectProject(p.id),
+          }))
+        : [];
+
     const tabs: PaletteEntry[] = [
+      {
+        id: "tab-strategy",
+        group: "Разделы",
+        title: "Стратегия",
+        icon: Compass,
+        accent: "text-amber-400",
+        run: () => onSelectTab("strategy"),
+      },
       {
         id: "tab-inbox",
         group: "Разделы",
@@ -163,8 +192,8 @@ export function CommandPalette({
         run: () => onOpenItem(item),
       }));
 
-    return [...actions, ...tabs, ...materialEntries];
-  }, [items, onSelectTab, onOpenItem, onCreateQuick]);
+    return [...actions, ...projectEntries, ...tabs, ...materialEntries];
+  }, [items, projects, activeProjectId, onSelectProject, onSelectTab, onOpenItem, onCreateQuick]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

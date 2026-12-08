@@ -2,11 +2,14 @@ import { useEffect, useState } from "react";
 import type {
   ArticleGoal,
   ArticlePlatform,
+  Campaign,
+  CampaignRole,
   ContentItem,
   ContentLink,
   ContentStatus,
   ContentType,
   CreateContentItemInput,
+  FunnelStage,
   ReelFormat,
   ReelGoal,
   TgPostRole,
@@ -16,20 +19,28 @@ import type {
 import {
   ARTICLE_GOAL_LABELS,
   ARTICLE_PLATFORM_LABELS,
+  CAMPAIGN_ROLE_LABELS,
+  CHANNEL_STATUSES,
   CONTENT_STATUS_LABELS,
+  FUNNEL_STAGE_LABELS,
+  inferFunnelStage,
   REEL_FORMAT_LABELS,
   REEL_GOAL_LABELS,
   TG_ROLE_LABELS,
 } from "@studio/shared";
 import { Plus, Trash2, X } from "lucide-react";
-import { ALL_STATUSES } from "./StatusBadge";
 
 interface ItemModalProps {
   open: boolean;
   item?: ContentItem | null;
+  projectId?: string;
+  enabledChannels?: ContentType[];
+  seriesPresets?: string[];
+  campaigns?: Campaign[];
   defaultDate?: string | null;
   defaultType?: ContentType;
   defaultTopicId?: string;
+  defaultCampaignId?: string | null;
   topics: Topic[];
   allItems: ContentItem[];
   onClose: () => void;
@@ -51,19 +62,24 @@ const REEL_GOALS: ReelGoal[] = ["reach", "trust", "convert"];
 const TG_ROLES: TgPostRole[] = ["for_you", "diary"];
 const ARTICLE_PLATFORMS: ArticlePlatform[] = ["vc", "habr"];
 const ARTICLE_GOALS: ArticleGoal[] = ["useful", "case", "native_promo"];
-const SERIES_PRESETS = [
-  "Стартап по вечерам",
-  "ИИ-агенты в бою",
-  "IT-жиза",
-  "Свой софт за вечер",
+const FUNNEL_STAGES: FunnelStage[] = ["awareness", "trust", "conversion"];
+const DEFAULT_SERIES_PRESETS = [
+  "Закулисье",
+  "Разборы",
+  "Кейсы",
 ];
 
 export function ItemModal({
   open,
   item,
+  projectId,
+  enabledChannels = ["tg", "reel", "article"],
+  seriesPresets,
+  campaigns = [],
   defaultDate,
   defaultType = "tg",
   defaultTopicId,
+  defaultCampaignId,
   topics,
   allItems,
   onClose,
@@ -71,11 +87,17 @@ export function ItemModal({
   onDelete,
 }: ItemModalProps) {
   const isEditing = Boolean(item);
+  const effectiveSeriesPresets =
+    seriesPresets && seriesPresets.length > 0 ? seriesPresets : DEFAULT_SERIES_PRESETS;
 
   const [title, setTitle] = useState("");
   const [type, setType] = useState<ContentType>(defaultType);
   const [topicId, setTopicId] = useState("");
   const [status, setStatus] = useState<ContentStatus>("idea");
+  const [funnelStage, setFunnelStage] = useState<FunnelStage>("awareness");
+  const [campaignId, setCampaignId] = useState("");
+  const [campaignRole, setCampaignRole] = useState<CampaignRole | "">("");
+  const [campaignOrder, setCampaignOrder] = useState("");
   const [role, setRole] = useState<TgPostRole | "">("");
   const [reelGoal, setReelGoal] = useState<ReelGoal>("reach");
   const [format, setFormat] = useState<ReelFormat | "">("");
@@ -105,6 +127,10 @@ export function ItemModal({
       setType(item.type);
       setTopicId(item.topicId || topics[0]?.id || "");
       setStatus(item.status);
+      setFunnelStage(inferFunnelStage(item));
+      setCampaignId(item.campaignId ?? "");
+      setCampaignRole(item.campaignRole ?? "");
+      setCampaignOrder(item.campaignOrder != null ? String(item.campaignOrder) : "");
       setRole(item.role ?? "");
       setReelGoal(item.reelGoal ?? "reach");
       setFormat(item.format ?? "");
@@ -124,10 +150,17 @@ export function ItemModal({
       setLinks(item.links ? [...item.links] : []);
     } else {
       setTitle("");
-      setType(defaultType);
+      const initType = enabledChannels.includes(defaultType)
+        ? defaultType
+        : enabledChannels[0] ?? "tg";
+      setType(initType);
       setTopicId(defaultTopicId || topics[0]?.id || "general");
       setStatus("idea");
-      setRole(defaultType === "tg" ? "for_you" : "");
+      setFunnelStage("awareness");
+      setCampaignId(defaultCampaignId ?? "");
+      setCampaignRole("");
+      setCampaignOrder("");
+      setRole(initType === "tg" ? "for_you" : "");
       setReelGoal("reach");
       setFormat(defaultType === "reel" ? "story" : "");
       setSeries("");
@@ -143,7 +176,7 @@ export function ItemModal({
       setNotes("");
       setLinks([]);
     }
-  }, [open, item, defaultDate, defaultType, defaultTopicId, topics]);
+  }, [open, item, defaultDate, defaultType, defaultTopicId, defaultCampaignId, topics, enabledChannels]);
 
   if (!open) return null;
 
@@ -170,10 +203,18 @@ export function ItemModal({
       .filter((l) => l.url.length > 0);
 
     const payload: CreateContentItemInput = {
+      projectId: item?.projectId || projectId,
       title: title.trim(),
       type,
       topicId: topicId || topics[0]?.id || "general",
       status,
+      funnelStage,
+      campaignId: campaignId || null,
+      campaignRole: campaignId && campaignRole ? campaignRole : null,
+      campaignOrder:
+        campaignId && campaignOrder.trim() && Number.isFinite(Number(campaignOrder))
+          ? Math.max(1, Math.round(Number(campaignOrder)))
+          : null,
       role: type === "tg" ? (role || null) : null,
       reelGoal: type === "reel" ? reelGoal : null,
       format: type === "reel" ? (format || null) : null,
@@ -318,13 +359,87 @@ export function ItemModal({
                 onChange={(e) => setStatus(e.target.value as ContentStatus)}
                 className="studio-input w-full px-3 py-2 text-sm"
               >
-                {ALL_STATUSES.map((st) => (
+                {Array.from(new Set([...CHANNEL_STATUSES[type], status])).map((st) => (
                   <option key={st} value={st}>
                     {CONTENT_STATUS_LABELS[st]}
                   </option>
                 ))}
               </select>
             </div>
+          </div>
+
+          {/* Strategy: Funnel stage + Campaign + Role/Order */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                Этап воронки
+              </label>
+              <select
+                data-testid="item-funnel-select"
+                value={funnelStage}
+                onChange={(e) => setFunnelStage(e.target.value as FunnelStage)}
+                className="studio-input w-full px-3 py-2 text-sm"
+              >
+                {FUNNEL_STAGES.map((f) => (
+                  <option key={f} value={f}>
+                    {FUNNEL_STAGE_LABELS[f]}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                Цепочка (кампания)
+              </label>
+              <select
+                data-testid="item-campaign-select"
+                value={campaignId}
+                onChange={(e) => setCampaignId(e.target.value)}
+                className="studio-input w-full px-3 py-2 text-sm"
+              >
+                <option value="">Без цепочки</option>
+                {campaigns.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.title}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {campaignId ? (
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                    Роль
+                  </label>
+                  <select
+                    value={campaignRole}
+                    onChange={(e) => setCampaignRole(e.target.value as CampaignRole | "")}
+                    className="studio-input w-full px-2 py-2 text-xs"
+                  >
+                    <option value="">—</option>
+                    <option value="hub">{CAMPAIGN_ROLE_LABELS.hub}</option>
+                    <option value="spoke">{CAMPAIGN_ROLE_LABELS.spoke}</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                    Шаг №
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={campaignOrder}
+                    onChange={(e) => setCampaignOrder(e.target.value)}
+                    placeholder="1"
+                    className="studio-input w-full px-2 py-2 text-xs"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div />
+            )}
           </div>
 
           {/* Role / Format + Date + Time */}
@@ -482,7 +597,7 @@ export function ItemModal({
                   className="studio-input w-full px-3 py-2 text-sm"
                 />
                 <datalist id="item-series-presets">
-                  {SERIES_PRESETS.map((preset) => (
+                  {effectiveSeriesPresets.map((preset) => (
                     <option key={preset} value={preset} />
                   ))}
                 </datalist>

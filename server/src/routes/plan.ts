@@ -5,15 +5,19 @@ import type { PlanService } from "../services/planService.js";
 export function createPlanRouter(planService: PlanService): Router {
   const router = Router();
 
-  router.get("/", (_req, res) => {
-    res.json(planService.listPlan());
+  router.get("/", (req, res) => {
+    const projectId = typeof req.query.projectId === "string" ? req.query.projectId : undefined;
+    res.json(planService.listPlan(projectId));
   });
 
   router.post("/topics", (req, res) => {
     const body = (req.body && typeof req.body === "object" ? req.body : {}) as {
       id?: string;
+      projectId?: string;
       title: string;
       emoji?: string;
+      description?: string;
+      targetShare?: number | null;
     };
     const topic = planService.createTopic(body);
     res.status(201).json(topic);
@@ -24,6 +28,8 @@ export function createPlanRouter(planService: PlanService): Router {
     const body = (req.body && typeof req.body === "object" ? req.body : {}) as {
       title?: string;
       emoji?: string;
+      description?: string;
+      targetShare?: number | null;
       sortOrder?: number;
     };
     const topic = planService.updateTopic(id, body);

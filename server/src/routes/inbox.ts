@@ -17,12 +17,14 @@ export function createInboxRouter(
 ): Router {
   const router = Router();
 
-  router.get("/", (_req, res) => {
-    res.json(inboxService.listEntries());
+  router.get("/", (req, res) => {
+    const projectId = typeof req.query.projectId === "string" ? req.query.projectId : undefined;
+    res.json(inboxService.listEntries(projectId));
   });
 
   router.post("/", (req, res) => {
     const body = (req.body && typeof req.body === "object" ? req.body : {}) as {
+      projectId?: string;
       rawText: string;
       source?: "text" | "voice";
       audioPath?: string | null;
@@ -47,9 +49,11 @@ export function createInboxRouter(
   router.post("/weekly-plan", async (req, res) => {
     const body = (req.body && typeof req.body === "object" ? req.body : {}) as {
       focus?: string;
+      projectId?: string;
     };
     const result = await inboxService.generateWeeklyPlan(
       typeof body.focus === "string" ? body.focus : undefined,
+      typeof body.projectId === "string" ? body.projectId : undefined,
     );
     res.json(result);
   });

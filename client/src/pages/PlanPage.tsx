@@ -1,16 +1,24 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
+  Campaign,
   ContentItem,
   ContentStatus,
   ContentType,
   CreateContentItemInput,
-  ReelGoal,
-  TgPostRole,
+  FunnelStage,
+  Project,
   Topic,
   UpdateContentItemInput,
 } from "@studio/shared";
-import { CONTENT_STATUS_LABELS, REEL_GOAL_SHORT } from "@studio/shared";
 import {
+  CHANNEL_LABELS,
+  CONTENT_STATUS_LABELS,
+  FUNNEL_STAGE_SHORT,
+  inferFunnelStage,
+  REEL_GOAL_SHORT,
+} from "@studio/shared";
+import {
+  ArrowRight,
   BookOpen,
   Calendar as CalendarIcon,
   ChevronLeft,
@@ -22,6 +30,7 @@ import {
   FileText,
   FolderKanban,
   FolderPlus,
+  GitBranch,
   GripVertical,
   Kanban,
   Link2,
@@ -35,25 +44,37 @@ import {
 import { api } from "../api/client";
 import { ItemModal } from "../components/ItemModal";
 import {
-  ALL_STATUSES,
   ArticleGoalBadge,
+  CampaignRoleBadge,
   FormatBadge,
+  FunnelStageBadge,
   RoleBadge,
   StatusBadge,
   TypeBadge,
 } from "../components/StatusBadge";
 
-type ViewMode = "kanban" | "topics" | "calendar";
+type ViewMode = "kanban" | "chains" | "topics" | "calendar";
+
+interface KanbanColumnDef {
+  id: string;
+  label: string;
+  statuses: ContentStatus[];
+  dropStatus: (item: ContentItem) => ContentStatus;
+}
 
 interface PlanPageProps {
+  project: Project | null;
+  projects?: Project[];
   topics: Topic[];
   items: ContentItem[];
+  campaigns: Campaign[];
   lastSyncedAt: string | null;
   onRefreshPlan: () => Promise<void>;
   onOpenInStudio: (
     item: ContentItem,
     targetTab?: "tg" | "script" | "montage" | "articles",
   ) => void;
+  onOpenStrategy?: () => void;
 }
 
 const MONTH_NAMES_RU = [
@@ -73,12 +94,6 @@ const MONTH_NAMES_RU = [
 
 const WEEKDAYS_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
 
-const REEL_GOAL_PILL_STYLES: Record<ReelGoal, string> = {
-  reach: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
-  trust: "bg-violet-500/15 text-violet-300 border-violet-500/30",
-  convert: "bg-amber-500/15 text-amber-300 border-amber-500/30",
-};
-
 function formatDateKey(date: Date): string {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, "0");
@@ -94,7 +109,6 @@ function extractDateKey(raw?: string | null): string | null {
 
 function buildMonthGrid(year: number, month: number): Date[] {
   const firstDay = new Date(year, month, 1);
-  // Monday-based offset: Mon=0 .. Sun=6
   const startOffset = (firstDay.getDay() + 6) % 7;
   const gridStart = new Date(year, month, 1 - startOffset);
   const days: Date[] = [];
@@ -111,26 +125,34 @@ function buildMonthGrid(year: number, month: number): Date[] {
 }
 
 export function PlanPage({
+  project,
+  projects = [],
   topics,
   items,
+  campaigns,
   lastSyncedAt,
   onRefreshPlan,
   onOpenInStudio,
+  onOpenStrategy,
 }: PlanPageProps) {
   const [viewMode, setViewMode] = useState<ViewMode>("kanban");
   const [typeFilter, setTypeFilter] = useState<"all" | ContentType>("all");
-  const [roleFilter, setRoleFilter] = useState<"all" | TgPostRole>("all");
+  const [funnelFilter, setFunnelFilter] = useState<"all" | FunnelStage>("all");
+  const [campaignFilter, setCampaignFilter] = useState<string>("all");
   const [hidePublished, setHidePublished] = useState<boolean>(true);
   const [showSyncMenu, setShowSyncMenu] = useState<boolean>(false);
   const [search, setSearch] = useState("");
+
+  // Cross-project calendar toggle
+  const [calendarAllProjects, setCalendarAllProjects] = useState(false);
+  const [allProjectItems, setAllProjectItems] = useState<ContentItem[] | null>(null);
 
   // Modal state
   const [modalOpen, setModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<ContentItem | null>(null);
   const [defaultDate, setDefaultDate] = useState<string | null>(null);
-  const [defaultTopicId, setDefaultTopicId] = useState<string | undefined>(
-    undefined,
-  );
+  const [defaultTopicId, setDefaultTopicId] = useState<string | undefined>(undefined);
+  const [defaultCampaignId, setDefaultCampaignId] = useState<string | null>(null);
 
   // New topic inline state
   const [showNewTopic, setShowNewTopic] = useState(false);
@@ -142,11 +164,9 @@ export function PlanPage({
   const [calYear, setCalYear] = useState(today.getFullYear());
   const [calMonth, setCalMonth] = useState(today.getMonth());
 
-  // Drag-and-drop state (Kanban statuses & Topics folders)
+  // Drag-and-drop state
   const [draggingItemId, setDraggingItemId] = useState<string | null>(null);
-  const [dragOverStatus, setDragOverStatus] = useState<ContentStatus | null>(
-    null,
-  );
+  const [dragOverColId, setDragOverColId] = useState<string | null>(null);
   const [dragOverTopicId, setDragOverTopicId] = useState<string | null>(null);
   const [optimisticPatch, setOptimisticPatch] = useState<
     Record<string, { status?: ContentStatus; topicId?: string }>
@@ -154,10 +174,7 @@ export function PlanPage({
 
   // Sync toast
   const [syncBusy, setSyncBusy] = useState<"import" | "export" | null>(null);
-  const [toast, setToast] = useState<{
-    kind: "ok" | "err";
-    text: string;
-  } | null>(null);
+  const [toast, setToast] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
   const showNotice = (kind: "ok" | "err", text: string) => {
     setToast({ kind, text });
@@ -165,6 +182,32 @@ export function PlanPage({
       setToast((curr) => (curr?.text === text ? null : curr));
     }, 3500);
   };
+
+  // Reset channel/campaign filter if switched project doesn't include them
+  const enabledChannels = project?.enabledChannels ?? ["tg", "reel", "article"];
+  useEffect(() => {
+    if (typeFilter !== "all" && !enabledChannels.includes(typeFilter)) {
+      setTypeFilter("all");
+    }
+    setCampaignFilter("all");
+  }, [project?.id, enabledChannels, typeFilter]);
+
+  useEffect(() => {
+    if (viewMode !== "calendar" || !calendarAllProjects) {
+      setAllProjectItems(null);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .getPlan("all")
+      .then((res) => {
+        if (!cancelled) setAllProjectItems(res.items);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [viewMode, calendarAllProjects, items]);
 
   const effectiveItems = useMemo(() => {
     if (Object.keys(optimisticPatch).length === 0) return items;
@@ -186,37 +229,57 @@ export function PlanPage({
     return map;
   }, [topics]);
 
+  const campaignsById = useMemo(() => {
+    const map = new Map<string, Campaign>();
+    for (const c of campaigns) map.set(c.id, c);
+    return map;
+  }, [campaigns]);
+
+  const projectsById = useMemo(() => {
+    const map = new Map<string, Project>();
+    for (const p of projects) map.set(p.id, p);
+    return map;
+  }, [projects]);
+
   const publishedCount = useMemo(
     () => effectiveItems.filter((i) => i.status === "published").length,
     [effectiveItems],
   );
 
-  const reelsFunnel = useMemo(() => {
-    const activeReels = effectiveItems.filter(
-      (i) => i.type === "reel" && i.status !== "published",
+  const unifiedFunnel = useMemo(() => {
+    const active = effectiveItems.filter(
+      (i) =>
+        i.status !== "published" &&
+        (typeFilter === "all" || i.type === typeFilter),
     );
-    let reachCount = 0;
-    let trustCount = 0;
-    let convertCount = 0;
-    for (const r of activeReels) {
-      if (r.reelGoal === "trust") trustCount++;
-      else if (r.reelGoal === "convert") convertCount++;
-      else reachCount++;
+    let awareness = 0;
+    let trust = 0;
+    let conversion = 0;
+    for (const it of active) {
+      const stage = inferFunnelStage(it);
+      if (stage === "trust") trust++;
+      else if (stage === "conversion") conversion++;
+      else awareness++;
     }
-    return {
-      total: activeReels.length,
-      reachCount,
-      trustCount,
-      convertCount,
-    };
-  }, [effectiveItems]);
+    return { total: active.length, awareness, trust, conversion };
+  }, [effectiveItems, typeFilter]);
 
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
     return effectiveItems.filter((item) => {
       if (hidePublished && item.status === "published") return false;
       if (typeFilter !== "all" && item.type !== typeFilter) return false;
-      if (roleFilter !== "all" && item.role !== roleFilter) return false;
+      if (funnelFilter !== "all" && inferFunnelStage(item) !== funnelFilter) {
+        return false;
+      }
+      if (campaignFilter === "__none__" && item.campaignId) return false;
+      if (
+        campaignFilter !== "all" &&
+        campaignFilter !== "__none__" &&
+        item.campaignId !== campaignFilter
+      ) {
+        return false;
+      }
       if (q) {
         const hay =
           `${item.title} ${item.body} ${item.notes} ${item.hookTitle} ${item.series ?? ""}`.toLowerCase();
@@ -224,33 +287,88 @@ export function PlanPage({
       }
       return true;
     });
-  }, [effectiveItems, hidePublished, typeFilter, roleFilter, search]);
+  }, [effectiveItems, hidePublished, typeFilter, funnelFilter, campaignFilter, search]);
 
-  const visibleKanbanStatuses = useMemo<ContentStatus[]>(() => {
+  // Clean 4-column unified Kanban in "all" mode; channel-native columns when filtered by channel
+  const kanbanColumns = useMemo<KanbanColumnDef[]>(() => {
     if (typeFilter === "tg") {
-      return hidePublished
-        ? ["idea", "draft", "scheduled"]
-        : ["idea", "draft", "scheduled", "published"];
+      const base: KanbanColumnDef[] = [
+        { id: "idea", label: "Идея", statuses: ["idea"], dropStatus: () => "idea" },
+        { id: "draft", label: "Черновик", statuses: ["draft", "script", "moderation"], dropStatus: () => "draft" },
+        { id: "scheduled", label: "В отложке", statuses: ["scheduled", "edited"], dropStatus: () => "scheduled" },
+      ];
+      if (!hidePublished) {
+        base.push({ id: "published", label: "Вышло", statuses: ["published"], dropStatus: () => "published" });
+      }
+      return base;
     }
     if (typeFilter === "article") {
-      return hidePublished
-        ? ["idea", "draft", "moderation", "scheduled"]
-        : ["idea", "draft", "moderation", "scheduled", "published"];
+      const base: KanbanColumnDef[] = [
+        { id: "idea", label: "Идея", statuses: ["idea"], dropStatus: () => "idea" },
+        { id: "draft", label: "Черновик", statuses: ["draft", "script"], dropStatus: () => "draft" },
+        { id: "moderation", label: "Модерация", statuses: ["moderation"], dropStatus: () => "moderation" },
+        { id: "scheduled", label: "В плане", statuses: ["scheduled", "edited"], dropStatus: () => "scheduled" },
+      ];
+      if (!hidePublished) {
+        base.push({ id: "published", label: "Вышло", statuses: ["published"], dropStatus: () => "published" });
+      }
+      return base;
     }
     if (typeFilter === "reel") {
-      return hidePublished
-        ? ["idea", "script", "filmed", "edited", "scheduled"]
-        : ["idea", "script", "filmed", "edited", "scheduled", "published"];
+      const base: KanbanColumnDef[] = [
+        { id: "idea", label: "Идея", statuses: ["idea"], dropStatus: () => "idea" },
+        { id: "script", label: "Сценарий", statuses: ["script", "draft"], dropStatus: () => "script" },
+        { id: "filmed", label: "Снято", statuses: ["filmed"], dropStatus: () => "filmed" },
+        { id: "edited", label: "Смонтировано", statuses: ["edited"], dropStatus: () => "edited" },
+        { id: "scheduled", label: "В отложке", statuses: ["scheduled"], dropStatus: () => "scheduled" },
+      ];
+      if (!hidePublished) {
+        base.push({ id: "published", label: "Вышло", statuses: ["published"], dropStatus: () => "published" });
+      }
+      return base;
     }
-    return hidePublished
-      ? ALL_STATUSES.filter((s) => s !== "published")
-      : ALL_STATUSES;
+    // Unified clean 4-column board (no horizontal scroll!)
+    const unified: KanbanColumnDef[] = [
+      { id: "idea", label: "Идея", statuses: ["idea"], dropStatus: () => "idea" },
+      {
+        id: "in_progress",
+        label: "В работе",
+        statuses: ["draft", "script", "filmed", "moderation"],
+        dropStatus: (it) => (it.type === "reel" ? "script" : "draft"),
+      },
+      {
+        id: "ready",
+        label: "Готово",
+        statuses: ["edited"],
+        dropStatus: (it) => (it.type === "reel" ? "edited" : "scheduled"),
+      },
+      {
+        id: "scheduled",
+        label: "В плане",
+        statuses: ["scheduled"],
+        dropStatus: () => "scheduled",
+      },
+    ];
+    if (!hidePublished) {
+      unified.push({
+        id: "published",
+        label: "Вышло",
+        statuses: ["published"],
+        dropStatus: () => "published",
+      });
+    }
+    return unified;
   }, [typeFilter, hidePublished]);
 
-  const openCreateModal = (opts?: { date?: string; topicId?: string }) => {
+  const openCreateModal = (opts?: {
+    date?: string;
+    topicId?: string;
+    campaignId?: string;
+  }) => {
     setEditingItem(null);
     setDefaultDate(opts?.date ?? null);
     setDefaultTopicId(opts?.topicId);
+    setDefaultCampaignId(opts?.campaignId ?? null);
     setModalOpen(true);
   };
 
@@ -258,6 +376,7 @@ export function PlanPage({
     setEditingItem(item);
     setDefaultDate(null);
     setDefaultTopicId(undefined);
+    setDefaultCampaignId(null);
     setModalOpen(true);
   };
 
@@ -269,7 +388,10 @@ export function PlanPage({
       await api.updateItem(existingId, payload as UpdateContentItemInput);
       showNotice("ok", "Карточка обновлена");
     } else {
-      await api.createItem(payload as CreateContentItemInput);
+      await api.createItem({
+        ...(payload as CreateContentItemInput),
+        projectId: project?.id,
+      });
       showNotice("ok", "Карточка добавлена в план");
     }
     await onRefreshPlan();
@@ -307,18 +429,18 @@ export function PlanPage({
     }
   };
 
-  const handleDropOnStatus = async (
+  const handleDropOnColumn = async (
     e: React.DragEvent<HTMLDivElement>,
-    targetStatus: ContentStatus,
+    col: KanbanColumnDef,
   ) => {
     e.preventDefault();
     const droppedId = e.dataTransfer.getData("text/plain") || draggingItemId;
-    setDragOverStatus(null);
+    setDragOverColId(null);
     setDraggingItemId(null);
     if (!droppedId) return;
     const item = itemsById.get(droppedId);
-    if (!item || item.status === targetStatus) return;
-    await handleInlineStatusChange(item, targetStatus);
+    if (!item || col.statuses.includes(item.status)) return;
+    await handleInlineStatusChange(item, col.dropStatus(item));
   };
 
   const handleDropOnTopic = async (
@@ -343,7 +465,7 @@ export function PlanPage({
     } catch (err) {
       showNotice(
         "err",
-        err instanceof Error ? err.message : "Не удалось перенести карточку в тему",
+        err instanceof Error ? err.message : "Не удалось перенести карточку",
       );
     } finally {
       setOptimisticPatch((prev) => {
@@ -394,17 +516,18 @@ export function PlanPage({
     if (!newTopicTitle.trim()) return;
     try {
       await api.createTopic({
+        projectId: project?.id,
         title: newTopicTitle.trim(),
         emoji: newTopicEmoji.trim() || "📁",
       });
       setNewTopicTitle("");
       setShowNewTopic(false);
       await onRefreshPlan();
-      showNotice("ok", "Тема добавлена");
+      showNotice("ok", "Столп добавлен");
     } catch (err) {
       showNotice(
         "err",
-        err instanceof Error ? err.message : "Не удалось создать тему",
+        err instanceof Error ? err.message : "Не удалось создать столп",
       );
     }
   };
@@ -415,9 +538,19 @@ export function PlanPage({
     [calYear, calMonth],
   );
 
+  const calendarSourceItems = useMemo(() => {
+    const source = calendarAllProjects && allProjectItems ? allProjectItems : filteredItems;
+    if (!calendarAllProjects) return source;
+    return source.filter((item) => {
+      if (hidePublished && item.status === "published") return false;
+      if (typeFilter !== "all" && item.type !== typeFilter) return false;
+      return true;
+    });
+  }, [calendarAllProjects, allProjectItems, filteredItems, hidePublished, typeFilter]);
+
   const itemsByDate = useMemo(() => {
     const map = new Map<string, ContentItem[]>();
-    for (const item of filteredItems) {
+    for (const item of calendarSourceItems) {
       const key = extractDateKey(item.date);
       if (!key) continue;
       const list = map.get(key) ?? [];
@@ -425,7 +558,7 @@ export function PlanPage({
       map.set(key, list);
     }
     return map;
-  }, [filteredItems]);
+  }, [calendarSourceItems]);
 
   const currentWeekCount = useMemo(() => {
     const now = new Date();
@@ -448,13 +581,13 @@ export function PlanPage({
     }).length;
   }, [items]);
 
-  const renderCard = (item: ContentItem) => {
-    const related = item.relatedItemId
-      ? itemsById.get(item.relatedItemId)
-      : undefined;
+  const renderCard = (item: ContentItem, showSubStage = false) => {
+    const related = item.relatedItemId ? itemsById.get(item.relatedItemId) : undefined;
     const topic = topicsById.get(item.topicId);
+    const campaign = item.campaignId ? campaignsById.get(item.campaignId) : undefined;
     const isDraggable = viewMode === "kanban" || viewMode === "topics";
     const isDragging = draggingItemId === item.id;
+    const funnel = inferFunnelStage(item);
 
     return (
       <div
@@ -469,7 +602,7 @@ export function PlanPage({
         }}
         onDragEnd={() => {
           setDraggingItemId(null);
-          setDragOverStatus(null);
+          setDragOverColId(null);
           setDragOverTopicId(null);
         }}
         onClick={() => openEditModal(item)}
@@ -481,29 +614,23 @@ export function PlanPage({
             : "border-[#243657] hover:border-[#365080]"
         }`}
       >
-        {/* Top row: Drag grip + Type + Role/Format + Date + Edit */}
+        {/* Top row */}
         <div className="flex items-center justify-between gap-1.5">
           <div className="flex items-center gap-1.5 flex-wrap min-w-0">
             {isDraggable && (
               <GripVertical className="h-3.5 w-3.5 text-slate-500 group-hover:text-slate-300 shrink-0 -ml-1" />
             )}
             <TypeBadge type={item.type} platform={item.platform} />
+            <FunnelStageBadge stage={funnel} />
             {item.type === "tg" && <RoleBadge role={item.role} />}
             {item.type === "article" && <ArticleGoalBadge goal={item.articleGoal} />}
-            {item.type === "reel" && item.reelGoal && (
-              <span
-                className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[10.5px] font-medium border ${REEL_GOAL_PILL_STYLES[item.reelGoal]}`}
-              >
-                {REEL_GOAL_SHORT[item.reelGoal]}
-              </span>
-            )}
             {item.type === "reel" && <FormatBadge format={item.format} />}
           </div>
           <div className="flex items-center gap-1 shrink-0">
             {item.date && (
               <span className="inline-flex items-center gap-1 text-[10.5px] text-slate-300 bg-[#0f192d] border border-[#223354] px-1.5 py-0.5 rounded-md tabular-nums">
                 <CalendarIcon className="h-2.5 w-2.5 text-amber-400" />
-                {item.date.slice(5)}
+                {item.date.slice(5, 10)}
               </span>
             )}
             <button
@@ -525,19 +652,42 @@ export function PlanPage({
           {item.title}
         </div>
 
-        {/* Status selector only outside Kanban (Kanban uses drag-and-drop) */}
-        {viewMode !== "kanban" && (
+        {/* Sub-stage pill in unified Kanban or full status badge outside Kanban */}
+        {viewMode !== "kanban" ? (
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <StatusBadge
               status={item.status}
+              type={item.type}
               onChange={(next) => void handleInlineStatusChange(item, next)}
               testId={`card-status-${item.id}`}
             />
           </div>
+        ) : (
+          showSubStage && (
+            <div className="flex items-center gap-1.5">
+              <StatusBadge status={item.status} type={item.type} />
+            </div>
+          )
         )}
 
-        {/* Topic + Series + Linked badge */}
+        {/* Campaign + Topic + Series + Linked badge */}
         <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+          {campaign && viewMode !== "chains" && (
+            <span
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-medium bg-white/[0.05] border border-white/[0.1] text-slate-200 truncate max-w-full"
+              title={`Цепочка: ${campaign.title}`}
+            >
+              <span
+                className="h-1.5 w-1.5 rounded-full shrink-0"
+                style={{ backgroundColor: campaign.color }}
+              />
+              <span className="truncate">
+                {campaign.title}
+                {item.campaignOrder ? ` · #${item.campaignOrder}` : ""}
+              </span>
+            </span>
+          )}
+          <CampaignRoleBadge role={item.campaignRole} />
           {item.type === "reel" && item.series?.trim() && (
             <span className="inline-flex items-center gap-1 text-[10.5px] text-slate-300 bg-white/[0.05] border border-white/[0.08] px-1.5 py-0.5 rounded-md truncate max-w-full">
               🎬 {item.series.trim()}
@@ -555,7 +705,12 @@ export function PlanPage({
             >
               <Link2 className="h-3 w-3 shrink-0" />
               <span className="truncate">
-                ТГ ↔ Рилс: {related.title}
+                {related.type === "tg"
+                  ? "ТГ"
+                  : related.type === "article"
+                    ? "Статья"
+                    : "Рилс"}
+                : {related.title}
               </span>
             </span>
           )}
@@ -584,7 +739,7 @@ export function PlanPage({
               className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#1b2b48] hover:bg-teal-600/80 text-slate-200 hover:text-white transition-colors cursor-pointer"
             >
               <BookOpen className="h-3 w-3" />
-              Открыть статью
+              Открыть
             </button>
           ) : (
             <>
@@ -624,7 +779,7 @@ export function PlanPage({
       <header className="px-6 py-3.5 border-b border-[#1d2c4a] bg-[#0e172a] flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div>
           <h1 className="text-lg font-bold text-white tracking-tight">
-            План
+            План{project ? ` · ${project.name}` : ""}
           </h1>
           <p className="text-xs text-slate-400 mt-0.5">
             В работе:{" "}
@@ -706,7 +861,7 @@ export function PlanPage({
         </div>
       )}
 
-      {/* Toolbar: Views + Filters + Search */}
+      {/* Toolbar */}
       <div className="px-6 py-3 border-b border-[#192642] flex flex-wrap items-center justify-between gap-3 shrink-0 bg-[#0c1426]">
         {/* View mode toggle */}
         <div className="inline-flex items-center p-1 rounded-xl bg-[#131e33] border border-[#243657]">
@@ -725,6 +880,19 @@ export function PlanPage({
           </button>
           <button
             type="button"
+            data-testid="plan-view-chains"
+            onClick={() => setViewMode("chains")}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+              viewMode === "chains"
+                ? "bg-[#22355a] text-white shadow-sm"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <GitBranch className="h-3.5 w-3.5" />
+            Цепочки
+          </button>
+          <button
+            type="button"
             data-testid="plan-view-topics"
             onClick={() => setViewMode("topics")}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
@@ -734,7 +902,7 @@ export function PlanPage({
             }`}
           >
             <FolderKanban className="h-3.5 w-3.5" />
-            Темы
+            Столпы
           </button>
           <button
             type="button"
@@ -753,70 +921,103 @@ export function PlanPage({
 
         {/* Filters */}
         <div className="flex items-center gap-2 flex-wrap">
-          {/* Type pills */}
+          {/* Dynamic Channel pills */}
           <div className="inline-flex items-center rounded-lg bg-[#131e33] border border-[#243657] p-0.5 text-xs">
-            {(
-              [
-                { id: "all", label: "Все" },
-                { id: "tg", label: "Telegram" },
-                { id: "reel", label: "Reels" },
-                { id: "article", label: "Статьи" },
-              ] as const
-            ).map((opt) => (
+            <button
+              type="button"
+              data-testid="plan-filter-type-all"
+              onClick={() => setTypeFilter("all")}
+              className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+                typeFilter === "all"
+                  ? "bg-blue-600 text-white"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              Все
+            </button>
+            {enabledChannels.map((ch) => (
               <button
-                key={opt.id}
+                key={ch}
                 type="button"
-                data-testid={`plan-filter-type-${opt.id}`}
-                onClick={() => setTypeFilter(opt.id)}
+                data-testid={`plan-filter-type-${ch}`}
+                onClick={() => setTypeFilter(ch)}
                 className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
-                  typeFilter === opt.id
+                  typeFilter === ch
                     ? "bg-blue-600 text-white"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
-                {opt.label}
+                {CHANNEL_LABELS[ch]}
               </button>
             ))}
           </div>
 
-          {/* Reels Funnel Balance (60 / 30 / 10) */}
-          {(typeFilter === "reel" ||
-            (typeFilter === "all" && reelsFunnel.total > 0)) && (
+          {/* Unified Funnel Balance pill */}
+          {unifiedFunnel.total > 0 && (
             <div
-              data-testid="reels-funnel-balance"
-              title="Баланс воронки Reels: цель 60% Охват / 30% Доверие / 10% Продукт"
+              data-testid={
+                typeFilter === "reel"
+                  ? "reels-funnel-balance"
+                  : "funnel-balance-pill"
+              }
+              title="Баланс воронки в работе: Охват / Доверие / Конверсия"
               className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-[#131e33] border border-[#243657] text-slate-300 tabular-nums"
             >
               <span className="inline-flex items-center gap-1">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                {REEL_GOAL_SHORT.reach} {reelsFunnel.reachCount}
+                {typeFilter === "reel"
+                  ? REEL_GOAL_SHORT.reach
+                  : FUNNEL_STAGE_SHORT.awareness}{" "}
+                {unifiedFunnel.awareness}
               </span>
               <span className="text-slate-600">·</span>
               <span className="inline-flex items-center gap-1">
                 <span className="h-1.5 w-1.5 rounded-full bg-violet-400" />
-                {REEL_GOAL_SHORT.trust} {reelsFunnel.trustCount}
+                {FUNNEL_STAGE_SHORT.trust} {unifiedFunnel.trust}
               </span>
               <span className="text-slate-600">·</span>
               <span className="inline-flex items-center gap-1">
                 <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-                {REEL_GOAL_SHORT.convert} {reelsFunnel.convertCount}
+                {typeFilter === "reel"
+                  ? REEL_GOAL_SHORT.convert
+                  : FUNNEL_STAGE_SHORT.conversion}{" "}
+                {unifiedFunnel.conversion}
               </span>
             </div>
           )}
 
-          {/* Role filter */}
+          {/* Funnel stage filter */}
           <select
-            data-testid="plan-filter-role"
-            value={roleFilter}
+            data-testid="plan-filter-funnel"
+            value={funnelFilter}
             onChange={(e) =>
-              setRoleFilter(e.target.value as "all" | TgPostRole)
+              setFunnelFilter(e.target.value as "all" | FunnelStage)
             }
             className="studio-input px-2.5 py-1.5 text-xs"
           >
-            <option value="all">Все роли</option>
-            <option value="for_you">Для вас</option>
-            <option value="diary">Дневник</option>
+            <option value="all">Вся воронка</option>
+            <option value="awareness">Охват</option>
+            <option value="trust">Доверие</option>
+            <option value="conversion">Конверсия</option>
           </select>
+
+          {/* Campaign filter */}
+          {campaigns.length > 0 && (
+            <select
+              data-testid="plan-filter-campaign"
+              value={campaignFilter}
+              onChange={(e) => setCampaignFilter(e.target.value)}
+              className="studio-input px-2.5 py-1.5 text-xs max-w-44"
+            >
+              <option value="all">Все цепочки</option>
+              <option value="__none__">Вне цепочек</option>
+              {campaigns.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.title}
+                </option>
+              ))}
+            </select>
+          )}
 
           {/* Hide Published toggle */}
           <button
@@ -828,7 +1029,6 @@ export function PlanPage({
                 ? "bg-[#1a2b4b] text-slate-200 border-[#314a78]"
                 : "bg-[#131e33] text-slate-400 border-[#243657] hover:text-slate-200"
             }`}
-            title="Показать или скрыть опубликованные карточки"
           >
             {hidePublished ? (
               <EyeOff className="h-3.5 w-3.5 text-amber-400" />
@@ -836,8 +1036,8 @@ export function PlanPage({
               <Eye className="h-3.5 w-3.5 text-emerald-400" />
             )}
             {hidePublished
-              ? `Архив скрыт (${publishedCount})`
-              : `Показан архив (${publishedCount})`}
+              ? `Архив (${publishedCount})`
+              : `Скрыть архив (${publishedCount})`}
           </button>
 
           {/* Search */}
@@ -849,7 +1049,7 @@ export function PlanPage({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Поиск..."
-              className="studio-input pl-8 pr-3 py-1.5 text-xs w-40 sm:w-48"
+              className="studio-input pl-8 pr-3 py-1.5 text-xs w-36 sm:w-44"
             />
           </div>
         </div>
@@ -861,27 +1061,33 @@ export function PlanPage({
         {viewMode === "kanban" && (
           <div
             data-testid="kanban-board"
-            className="flex gap-3.5 h-full min-h-[480px] overflow-x-auto pb-2"
+            className="grid gap-3.5 h-full min-h-[480px] pb-2"
+            style={{
+              gridTemplateColumns: `repeat(${kanbanColumns.length}, minmax(240px, 1fr))`,
+            }}
           >
-            {visibleKanbanStatuses.map((status) => {
-              const colItems = filteredItems.filter((i) => i.status === status);
-              const isDropTarget = dragOverStatus === status;
+            {kanbanColumns.map((col) => {
+              const colItems = filteredItems.filter((i) =>
+                col.statuses.includes(i.status),
+              );
+              const isDropTarget = dragOverColId === col.id;
+              const isGroupedCol = col.statuses.length > 1;
               return (
                 <div
-                  key={status}
-                  data-testid={`kanban-col-${status}`}
+                  key={col.id}
+                  data-testid={`kanban-col-${col.id}`}
                   onDragOver={(e) => {
                     e.preventDefault();
                     e.dataTransfer.dropEffect = "move";
-                    if (dragOverStatus !== status) setDragOverStatus(status);
+                    if (dragOverColId !== col.id) setDragOverColId(col.id);
                   }}
                   onDragLeave={(e) => {
                     if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                      setDragOverStatus((curr) => (curr === status ? null : curr));
+                      setDragOverColId((curr) => (curr === col.id ? null : curr));
                     }
                   }}
-                  onDrop={(e) => void handleDropOnStatus(e, status)}
-                  className={`w-64 shrink-0 flex flex-col rounded-xl border overflow-hidden transition-colors ${
+                  onDrop={(e) => void handleDropOnColumn(e, col)}
+                  className={`flex flex-col rounded-xl border overflow-hidden transition-colors min-w-0 ${
                     isDropTarget
                       ? "bg-[#14233f] border-amber-400/80 ring-1 ring-amber-400/35"
                       : "bg-[#0e182c] border-[#1d2d4b]"
@@ -890,7 +1096,7 @@ export function PlanPage({
                   <div className="px-3.5 py-2.5 border-b border-[#1c2b47] flex items-center justify-between bg-[#111d35]">
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-semibold text-slate-200">
-                        {CONTENT_STATUS_LABELS[status]}
+                        {col.label}
                       </span>
                       <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded-md bg-[#1c2c4a] text-slate-400 tabular-nums">
                         {colItems.length}
@@ -915,16 +1121,14 @@ export function PlanPage({
                             : "border-transparent text-slate-600"
                         }`}
                       >
-                        {isDropTarget
-                          ? `Перенести в «${CONTENT_STATUS_LABELS[status]}»`
-                          : "Пусто"}
+                        {isDropTarget ? `Перенести в «${col.label}»` : "Пусто"}
                       </div>
                     ) : (
                       <>
-                        {colItems.map((item) => renderCard(item))}
+                        {colItems.map((item) => renderCard(item, isGroupedCol))}
                         {isDropTarget && (
                           <div className="rounded-lg border border-dashed border-amber-400/60 bg-amber-400/5 py-3 text-center text-[11px] font-medium text-amber-300">
-                            Перенести в «{CONTENT_STATUS_LABELS[status]}»
+                            Перенести в «{col.label}»
                           </div>
                         )}
                       </>
@@ -936,12 +1140,108 @@ export function PlanPage({
           </div>
         )}
 
-        {/* VIEW 2: TOPICS (FOLDERS) */}
+        {/* VIEW 2: CHAINS / CAMPAIGNS */}
+        {viewMode === "chains" && (
+          <div data-testid="chains-view" className="space-y-5 max-w-6xl mx-auto">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-slate-300">
+                Цепочки ({campaigns.length})
+              </h2>
+              {onOpenStrategy && (
+                <button
+                  type="button"
+                  onClick={onOpenStrategy}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 cursor-pointer"
+                >
+                  <GitBranch className="h-3.5 w-3.5" />
+                  Собрать цепочку
+                </button>
+              )}
+            </div>
+
+            {campaigns.map((camp) => {
+              const campItems = filteredItems
+                .filter((i) => i.campaignId === camp.id)
+                .sort((a, b) => (a.campaignOrder ?? 999) - (b.campaignOrder ?? 999));
+              return (
+                <div
+                  key={camp.id}
+                  className="rounded-2xl border border-[#1e2f4f] bg-[#0e182c] overflow-hidden"
+                >
+                  <div className="px-4 py-3 border-b border-[#1c2b47] bg-[#111d35] flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="h-2.5 w-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: camp.color }}
+                      />
+                      <h3 className="text-sm font-semibold text-white truncate">
+                        {camp.title}
+                      </h3>
+                      <span className="text-xs px-2 py-0.5 rounded-full bg-[#1c2c4a] text-slate-300 tabular-nums">
+                        {campItems.length}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openCreateModal({ campaignId: camp.id })}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs text-slate-300 hover:text-white hover:bg-[#1e3154] cursor-pointer"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Шаг
+                    </button>
+                  </div>
+
+                  {campItems.length === 0 ? (
+                    <div className="px-4 py-6 text-xs text-slate-500 text-center">
+                      Пусто
+                    </div>
+                  ) : (
+                    <div className="p-4 flex items-stretch gap-3 overflow-x-auto">
+                      {campItems.map((item, idx) => (
+                        <div key={item.id} className="flex items-center gap-2 shrink-0">
+                          <div className="w-72">{renderCard(item)}</div>
+                          {idx < campItems.length - 1 && (
+                            <ArrowRight className="h-4 w-4 text-slate-600 shrink-0" />
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {/* Unassigned items */}
+            {(() => {
+              const orphans = filteredItems.filter((i) => !i.campaignId);
+              if (orphans.length === 0) return null;
+              return (
+                <div className="rounded-2xl border border-[#1e2f4f] bg-[#0e182c] overflow-hidden">
+                  <div className="px-4 py-3 border-b border-[#1c2b47] bg-[#111d35] flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-sm font-semibold text-slate-300">
+                        Вне цепочек
+                      </h3>
+                      <span className="text-xs px-2 py-0.5 rounded-full bg-[#1c2c4a] text-slate-400 tabular-nums">
+                        {orphans.length}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="p-4 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                    {orphans.map((item) => renderCard(item))}
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+        )}
+
+        {/* VIEW 3: PILLARS (TOPICS) */}
         {viewMode === "topics" && (
           <div data-testid="topics-view" className="space-y-5 max-w-6xl mx-auto">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold text-slate-300">
-                Темы ({topics.length})
+                Столпы ({topics.length})
               </h2>
               <button
                 type="button"
@@ -949,7 +1249,7 @@ export function PlanPage({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#15233d] hover:bg-[#1e3154] text-slate-200 border border-[#273a5e] cursor-pointer"
               >
                 <FolderPlus className="h-3.5 w-3.5 text-amber-400" />
-                Новая тема
+                Новый столп
               </button>
             </div>
 
@@ -969,7 +1269,7 @@ export function PlanPage({
                   type="text"
                   value={newTopicTitle}
                   onChange={(e) => setNewTopicTitle(e.target.value)}
-                  placeholder="Название новой темы..."
+                  placeholder="Название столпа..."
                   className="studio-input flex-1 min-w-48 px-3 py-1.5 text-sm"
                   autoFocus
                 />
@@ -977,15 +1277,13 @@ export function PlanPage({
                   type="submit"
                   className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 cursor-pointer"
                 >
-                  Создать тему
+                  Создать
                 </button>
               </form>
             )}
 
             {topics.map((topic) => {
-              const topicItems = filteredItems.filter(
-                (i) => i.topicId === topic.id,
-              );
+              const topicItems = filteredItems.filter((i) => i.topicId === topic.id);
               const isTopicTarget = dragOverTopicId === topic.id;
               return (
                 <div
@@ -1017,6 +1315,11 @@ export function PlanPage({
                       <span className="text-xs px-2 py-0.5 rounded-full bg-[#1c2c4a] text-slate-300 tabular-nums">
                         {topicItems.length}
                       </span>
+                      {topic.targetShare != null && (
+                        <span className="text-[11px] text-slate-400 tabular-nums">
+                          цель {topic.targetShare}%
+                        </span>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -1043,14 +1346,10 @@ export function PlanPage({
           </div>
         )}
 
-        {/* VIEW 3: CALENDAR */}
+        {/* VIEW 4: CALENDAR */}
         {viewMode === "calendar" && (
-          <div
-            data-testid="calendar-view"
-            className="max-w-6xl mx-auto space-y-4"
-          >
-            {/* Month nav */}
-            <div className="flex items-center justify-between">
+          <div data-testid="calendar-view" className="max-w-6xl mx-auto space-y-4">
+            <div className="flex items-center justify-between flex-wrap gap-2">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -1094,9 +1393,36 @@ export function PlanPage({
                   Сегодня
                 </button>
               </div>
+
+              {projects.length > 1 && (
+                <div className="inline-flex items-center rounded-lg bg-[#131e33] border border-[#243657] p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setCalendarAllProjects(false)}
+                    className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                      !calendarAllProjects
+                        ? "bg-[#22355a] text-white"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    Этот проект
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="calendar-all-projects-btn"
+                    onClick={() => setCalendarAllProjects(true)}
+                    className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                      calendarAllProjects
+                        ? "bg-[#22355a] text-white"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    Все проекты
+                  </button>
+                </div>
+              )}
             </div>
 
-            {/* Grid */}
             <div className="rounded-2xl overflow-hidden border border-[#243657] bg-[#0e182c]">
               <div className="grid grid-cols-7 bg-[#131e33] border-b border-[#243657]">
                 {WEEKDAYS_RU.map((wd) => (
@@ -1145,23 +1471,41 @@ export function PlanPage({
                       </div>
 
                       <div className="space-y-1">
-                        {dayItems.map((it) => (
-                          <div
-                            key={it.id}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              openEditModal(it);
-                            }}
-                            className={`px-1.5 py-1 rounded-md text-[11px] font-medium truncate border transition-colors ${
-                              it.type === "tg"
-                                ? "bg-sky-500/15 border-sky-500/30 text-sky-200 hover:bg-sky-500/25"
-                                : "bg-fuchsia-500/15 border-fuchsia-500/30 text-fuchsia-200 hover:bg-fuchsia-500/25"
-                            }`}
-                            title={`${it.title} (${CONTENT_STATUS_LABELS[it.status]})`}
-                          >
-                            {it.type === "tg" ? "ТГ" : "Рилс"} · {it.title}
-                          </div>
-                        ))}
+                        {dayItems.map((it) => {
+                          const itemProject = calendarAllProjects
+                            ? projectsById.get(it.projectId)
+                            : undefined;
+                          const pillClass =
+                            it.type === "tg"
+                              ? "bg-sky-500/15 border-sky-500/30 text-sky-200 hover:bg-sky-500/25"
+                              : it.type === "article"
+                                ? it.platform === "habr"
+                                  ? "bg-teal-500/15 border-teal-500/30 text-teal-200 hover:bg-teal-500/25"
+                                  : "bg-rose-500/15 border-rose-500/30 text-rose-200 hover:bg-rose-500/25"
+                                : "bg-fuchsia-500/15 border-fuchsia-500/30 text-fuchsia-200 hover:bg-fuchsia-500/25";
+                          const typeShort =
+                            it.type === "tg"
+                              ? "ТГ"
+                              : it.type === "article"
+                                ? it.platform === "habr"
+                                  ? "Habr"
+                                  : "VC"
+                                : "Рилс";
+                          return (
+                            <div
+                              key={it.id}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openEditModal(it);
+                              }}
+                              className={`px-1.5 py-1 rounded-md text-[11px] font-medium truncate border transition-colors ${pillClass}`}
+                              title={`${it.title} (${CONTENT_STATUS_LABELS[it.status]})`}
+                            >
+                              {itemProject ? `${itemProject.emoji} ` : ""}
+                              {typeShort} · {it.title}
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   );
@@ -1176,8 +1520,13 @@ export function PlanPage({
       <ItemModal
         open={modalOpen}
         item={editingItem}
+        projectId={project?.id}
+        enabledChannels={enabledChannels}
+        seriesPresets={project?.settings?.seriesPresets}
+        campaigns={campaigns}
         defaultDate={defaultDate}
         defaultTopicId={defaultTopicId}
+        defaultCampaignId={defaultCampaignId}
         topics={topics}
         allItems={items}
         onClose={() => setModalOpen(false)}

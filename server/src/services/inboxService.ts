@@ -16,6 +16,7 @@ import type {
   TgPostRole,
   Topic,
 } from "@studio/shared";
+import { DEFAULT_PROJECT_ID } from "@studio/shared";
 import type { StudioDb } from "../db/database.js";
 import type { PlanService } from "./planService.js";
 import type { SettingsService } from "./settingsService.js";
@@ -39,6 +40,7 @@ export interface AgentRegistryLike {
 
 interface InboxRow {
   id: string;
+  project_id: string;
   raw_text: string;
   source: string;
   audio_path: string | null;
@@ -75,6 +77,7 @@ function parseIdeasJson(raw: string | null): ParsedIdea[] {
 function rowToEntry(row: InboxRow): InboxEntry {
   return {
     id: row.id,
+    projectId: row.project_id || DEFAULT_PROJECT_ID,
     rawText: row.raw_text,
     source: row.source === "voice" ? "voice" : "text",
     audioPath: row.audio_path ?? null,
@@ -276,14 +279,25 @@ export class InboxService {
     private readonly agentRegistry: AgentRegistryLike,
   ) {}
 
-  listEntries(): InboxEntry[] {
-    const rows = this.studioDb.db
-      .prepare(
-        `SELECT id, raw_text, source, audio_path, ai_result_json, status, created_at
-         FROM inbox_entries
-         ORDER BY created_at DESC`,
-      )
-      .all() as unknown as InboxRow[];
+  listEntries(projectId?: string): InboxEntry[] {
+    const pid = projectId?.trim();
+    const rows =
+      pid && pid !== "all"
+        ? (this.studioDb.db
+            .prepare(
+              `SELECT id, project_id, raw_text, source, audio_path, ai_result_json, status, created_at
+               FROM inbox_entries
+               WHERE project_id = ?
+               ORDER BY created_at DESC`,
+            )
+            .all(pid) as unknown as InboxRow[])
+        : (this.studioDb.db
+            .prepare(
+              `SELECT id, project_id, raw_text, source, audio_path, ai_result_json, status, created_at
+               FROM inbox_entries
+               ORDER BY created_at DESC`,
+            )
+            .all() as unknown as InboxRow[]);
 
     return rows.map(rowToEntry);
   }
@@ -291,7 +305,7 @@ export class InboxService {
   getEntry(id: string): InboxEntry | null {
     const row = this.studioDb.db
       .prepare(
-        `SELECT id, raw_text, source, audio_path, ai_result_json, status, created_at
+        `SELECT id, project_id, raw_text, source, audio_path, ai_result_json, status, created_at
          FROM inbox_entries WHERE id = ?`,
       )
       .get(id) as InboxRow | undefined;
@@ -300,6 +314,7 @@ export class InboxService {
   }
 
   createEntry(input: {
+    projectId?: string;
     rawText: string;
     source?: "text" | "voice";
     audioPath?: string | null;
@@ -310,16 +325,17 @@ export class InboxService {
     }
 
     const id = `inbox-${crypto.randomUUID().slice(0, 12)}`;
+    const projectId = input.projectId?.trim() || DEFAULT_PROJECT_ID;
     const source = input.source === "voice" ? "voice" : "text";
     const audioPath = input.audioPath ?? null;
     const now = new Date().toISOString();
 
     this.studioDb.db
       .prepare(
-        `INSERT INTO inbox_entries (id, raw_text, source, audio_path, ai_result_json, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO inbox_entries (id, project_id, raw_text, source, audio_path, ai_result_json, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, rawText, source, audioPath, "[]", "new", now);
+      .run(id, projectId, rawText, source, audioPath, "[]", "new", now);
 
     const created = this.getEntry(id);
     if (!created) {
@@ -398,7 +414,7 @@ export class InboxService {
       throw httpError(404, `Запись во входящих не найдена: ${id}`);
     }
 
-    const plan = this.planService.listPlan();
+    const plan = this.planService.listPlan(entry.projectId);
     const topicsDesc = plan.topics
       .map((t) => `- "${t.id}": ${t.emoji} ${t.title}`)
       .join("\n");
@@ -494,7 +510,7 @@ export class InboxService {
     }
 
     const idea = entry.ideas[ideaIndex];
-    const plan = this.planService.listPlan();
+    const plan = this.planService.listPlan(entry.projectId);
     const validTopicIds = new Set(plan.topics.map((t) => t.id));
 
     let topicId = overrides?.topicId?.trim() || idea.topicId;
@@ -503,7 +519,7 @@ export class InboxService {
         topicId = plan.topics[0].id;
       } else {
         const createdTopic = this.planService.createTopic({
-          id: "work",
+          projectId: entry.projectId,
           title: "Работа и мысли",
           emoji: "🧠",
         });
@@ -535,6 +551,7 @@ export class InboxService {
     }
 
     const createInput: CreateContentItemInput = {
+      projectId: overrides?.projectId ?? entry.projectId,
       topicId,
       type,
       title: overrides?.title ?? idea.title,
@@ -613,8 +630,9 @@ export class InboxService {
 
   async generateWeeklyPlan(
     focus?: string,
+    projectId?: string,
   ): Promise<{ ideas: ParsedIdea[]; rawResponse: string }> {
-    const plan = this.planService.listPlan();
+    const plan = this.planService.listPlan(projectId);
     const topicsDesc = plan.topics
       .map((t) => `- "${t.id}": ${t.emoji} ${t.title}`)
       .join("\n");

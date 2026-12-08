@@ -1,11 +1,13 @@
 import crypto from "node:crypto";
 import type { AuthorMemoryItem, MemoryCategory } from "@studio/shared";
-import { MEMORY_CATEGORY_LABELS } from "@studio/shared";
+import { DEFAULT_PROJECT_ID, MEMORY_CATEGORY_LABELS } from "@studio/shared";
 import type { StudioDb } from "../db/database.js";
 import type { AgentRegistry } from "./agent/provider.js";
 
 interface MemoryRow {
   id: string;
+  project_id: string;
+  is_global: number;
   category: string;
   key: string;
   value: string;
@@ -42,6 +44,8 @@ function httpError(statusCode: number, message: string): Error & { statusCode: n
 function rowToItem(row: MemoryRow): AuthorMemoryItem {
   return {
     id: row.id,
+    projectId: row.project_id || DEFAULT_PROJECT_ID,
+    isGlobal: Boolean(row.is_global),
     category: normalizeCategory(row.category),
     key: row.key,
     value: row.value,
@@ -202,29 +206,48 @@ export class MemoryService {
     private readonly agentRegistry?: AgentRegistry,
   ) {}
 
-  list(): AuthorMemoryItem[] {
-    const rows = this.studioDb.db
-      .prepare(
-        `SELECT id, category, key, value, source, created_at, updated_at
-         FROM author_memory
-         ORDER BY
-           CASE category
-             WHEN 'contacts' THEN 1
-             WHEN 'author' THEN 2
-             WHEN 'product' THEN 3
-             WHEN 'style' THEN 4
-             ELSE 5
-           END ASC,
-           updated_at DESC`,
-      )
-      .all() as unknown as MemoryRow[];
+  list(projectId?: string): AuthorMemoryItem[] {
+    const pid = projectId?.trim();
+    const rows =
+      pid && pid !== "all"
+        ? (this.studioDb.db
+            .prepare(
+              `SELECT id, project_id, is_global, category, key, value, source, created_at, updated_at
+               FROM author_memory
+               WHERE project_id = ? OR is_global = 1
+               ORDER BY
+                 CASE category
+                   WHEN 'contacts' THEN 1
+                   WHEN 'author' THEN 2
+                   WHEN 'product' THEN 3
+                   WHEN 'style' THEN 4
+                   ELSE 5
+                 END ASC,
+                 updated_at DESC`,
+            )
+            .all(pid) as unknown as MemoryRow[])
+        : (this.studioDb.db
+            .prepare(
+              `SELECT id, project_id, is_global, category, key, value, source, created_at, updated_at
+               FROM author_memory
+               ORDER BY
+                 CASE category
+                   WHEN 'contacts' THEN 1
+                   WHEN 'author' THEN 2
+                   WHEN 'product' THEN 3
+                   WHEN 'style' THEN 4
+                   ELSE 5
+                 END ASC,
+                 updated_at DESC`,
+            )
+            .all() as unknown as MemoryRow[]);
     return rows.map(rowToItem);
   }
 
   get(id: string): AuthorMemoryItem | null {
     const row = this.studioDb.db
       .prepare(
-        `SELECT id, category, key, value, source, created_at, updated_at
+        `SELECT id, project_id, is_global, category, key, value, source, created_at, updated_at
          FROM author_memory
          WHERE id = ?`,
       )
@@ -233,6 +256,8 @@ export class MemoryService {
   }
 
   upsert(input: {
+    projectId?: string;
+    isGlobal?: boolean;
     category?: MemoryCategory;
     key: string;
     value: string;
@@ -243,21 +268,23 @@ export class MemoryService {
     if (!key) throw httpError(400, "Укажите название факта");
     if (!value) throw httpError(400, "Укажите значение факта");
 
+    const projectId = input.projectId?.trim() || DEFAULT_PROJECT_ID;
+    const isGlobal = Boolean(input.isGlobal);
     const category = normalizeCategory(input.category);
     const source: "manual" | "auto" = input.source === "auto" ? "auto" : "manual";
     const now = new Date().toISOString();
 
-    const existingAll = this.list();
+    const existingAll = this.list(projectId);
     const normKey = normalizeKey(key);
-    const duplicate = existingAll.find((item) => normalizeKey(item.key) === normKey);
+    const duplicate = existingAll.find(
+      (item) => normalizeKey(item.key) === normKey && (item.projectId === projectId || item.isGlobal === isGlobal),
+    );
 
     if (duplicate) {
-      // Do not let an automatic extractor overwrite a manually curated fact with identical meaning
-      // unless value changed explicitly via user answer or manual edit.
       this.studioDb.db
         .prepare(
           `UPDATE author_memory
-           SET category = ?, key = ?, value = ?, source = ?, updated_at = ?
+           SET category = ?, key = ?, value = ?, source = ?, is_global = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
@@ -265,6 +292,7 @@ export class MemoryService {
           source === "manual" ? key : duplicate.key,
           value,
           source === "manual" ? "manual" : duplicate.source,
+          input.isGlobal !== undefined ? (isGlobal ? 1 : 0) : duplicate.isGlobal ? 1 : 0,
           now,
           duplicate.id,
         );
@@ -274,17 +302,17 @@ export class MemoryService {
     const id = `mem-${crypto.randomUUID().slice(0, 10)}`;
     this.studioDb.db
       .prepare(
-        `INSERT INTO author_memory (id, category, key, value, source, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO author_memory (id, project_id, is_global, category, key, value, source, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, category, key, value, source, now, now);
+      .run(id, projectId, isGlobal ? 1 : 0, category, key, value, source, now, now);
 
     return this.get(id)!;
   }
 
   update(
     id: string,
-    patch: { category?: MemoryCategory; key?: string; value?: string },
+    patch: { category?: MemoryCategory; key?: string; value?: string; isGlobal?: boolean },
   ): AuthorMemoryItem {
     const existing = this.get(id);
     if (!existing) throw httpError(404, "Факт памяти не найден");
@@ -293,6 +321,7 @@ export class MemoryService {
       patch.category !== undefined ? normalizeCategory(patch.category) : existing.category;
     const nextKey = patch.key !== undefined ? patch.key.trim() : existing.key;
     const nextValue = patch.value !== undefined ? patch.value.trim() : existing.value;
+    const nextGlobal = patch.isGlobal !== undefined ? patch.isGlobal : existing.isGlobal;
 
     if (!nextKey) throw httpError(400, "Название факта не может быть пустым");
     if (!nextValue) throw httpError(400, "Значение факта не может быть пустым");
@@ -301,10 +330,10 @@ export class MemoryService {
     this.studioDb.db
       .prepare(
         `UPDATE author_memory
-         SET category = ?, key = ?, value = ?, source = 'manual', updated_at = ?
+         SET category = ?, key = ?, value = ?, is_global = ?, source = 'manual', updated_at = ?
          WHERE id = ?`,
       )
-      .run(nextCategory, nextKey, nextValue, now, id);
+      .run(nextCategory, nextKey, nextValue, nextGlobal ? 1 : 0, now, id);
 
     return this.get(id)!;
   }
@@ -315,8 +344,8 @@ export class MemoryService {
     this.studioDb.db.prepare("DELETE FROM author_memory WHERE id = ?").run(id);
   }
 
-  formatForPrompt(): string {
-    const items = this.list();
+  formatForPrompt(projectId?: string): string {
+    const items = this.list(projectId);
     if (items.length === 0) return "";
     const lines = items.map(
       (m) => `- [${MEMORY_CATEGORY_LABELS[m.category]}] ${m.key}: ${m.value}`,
