@@ -97,7 +97,14 @@ export function createApp(options?: CreateAppOptions): StudioAppInstance {
     planService,
   );
   const inboxService = new InboxService(studioDb, settingsService, planService, agentRegistry);
-  const reelService = new ReelService(studioDb, settingsService, planService, agentRegistry);
+  const reelService = new ReelService(
+    studioDb,
+    settingsService,
+    planService,
+    agentRegistry,
+    backgroundManager,
+    memoryService,
+  );
   const publisherService = new PublisherService(
     studioDb,
     planService,

@@ -1,21 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  CalendarPlus,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clapperboard,
+  Copy,
   Download,
+  Eye,
   FileText,
   Film,
   FolderOpen,
   History,
   Image as ImageIcon,
+  Layers,
   Loader2,
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Scissors,
   SlidersHorizontal,
@@ -27,13 +32,19 @@ import {
   Volume2,
   Wand2,
   X,
+  Zap,
 } from "lucide-react";
 import {
   CONTENT_STATUS_LABELS,
+  type AgentBackgroundJob,
   type ContentItem,
   type IntakeScanCandidate,
+  type ReelAnalysis,
   type ReelConfig,
+  type ReelEditorialSuggestion,
   type ReelJob,
+  type ReelOverlay,
+  type ReelOverlayMode,
   type ReelProjectDetail,
   type ReelProjectSummary,
   type ReelRevision,
@@ -149,7 +160,33 @@ function sourceLocationLabel(loc: IntakeScanCandidate["sourceLocation"]): string
 }
 
 type MediaTab = "output" | "source" | "sheet" | "cover";
-type RightTab = "revise" | "transcript" | "config";
+type RightTab = "review" | "overlays" | "revise" | "transcript" | "config";
+
+const SUGGESTION_KIND_META: Record<
+  ReelEditorialSuggestion["kind"],
+  { label: string; badgeClass: string }
+> = {
+  cut: {
+    label: "Вырезать",
+    badgeClass: "border-rose-500/35 bg-rose-500/15 text-rose-200",
+  },
+  screenshot: {
+    label: "Скриншот",
+    badgeClass: "border-amber-400/35 bg-amber-400/15 text-amber-200",
+  },
+  framing: {
+    label: "Кадр",
+    badgeClass: "border-sky-500/35 bg-sky-500/15 text-sky-200",
+  },
+  pacing: {
+    label: "Темп",
+    badgeClass: "border-violet-500/35 bg-violet-500/15 text-violet-200",
+  },
+  hook_tip: {
+    label: "На будущее",
+    badgeClass: "border-slate-500/35 bg-slate-500/15 text-slate-300",
+  },
+};
 
 interface CandidateBinding {
   itemId: string;
@@ -164,16 +201,26 @@ interface JobStreamEvent {
 }
 
 export interface MontagePageProps {
+  projectId?: string;
   initialSlug?: string | null;
   embedded?: boolean;
   linkedItem?: ContentItem | null;
+  backgroundJobs?: AgentBackgroundJob[];
+  onRefreshPlan?: () => Promise<void>;
+  onRefreshJobs?: () => Promise<void>;
+  onSelectItemId?: (itemId: string | null) => void;
   onOpenItem?: (itemId: string, tab: "plan" | "tg" | "script") => void;
 }
 
 export function MontagePage({
+  projectId,
   initialSlug,
   embedded = false,
   linkedItem = null,
+  backgroundJobs = [],
+  onRefreshPlan,
+  onRefreshJobs,
+  onSelectItemId,
   onOpenItem,
 }: MontagePageProps) {
   // Global lists & settings
@@ -206,9 +253,34 @@ export function MontagePage({
   const [dragOver, setDragOver] = useState(false);
   const [uploadTargetItemId, setUploadTargetItemId] = useState<string>(linkedItem?.id ?? "");
   const [uploadTargetSlug, setUploadTargetSlug] = useState<string>("");
+  const [autoProduceOnDrop, setAutoProduceOnDrop] = useState<boolean>(true);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const linkedItemRef = useRef<ContentItem | null>(linkedItem);
   linkedItemRef.current = linkedItem;
+
+  // AI Editor review & screenshot overlays state
+  const [analyzing, setAnalyzing] = useState(false);
+  const [autoProducing, setAutoProducing] = useState(false);
+  const [promotingToPlan, setPromotingToPlan] = useState(false);
+  const [copiedCaption, setCopiedCaption] = useState(false);
+  const [suggestionBusyId, setSuggestionBusyId] = useState<string | null>(null);
+  const [suggestionModes, setSuggestionModes] = useState<Record<string, ReelOverlayMode>>({});
+  const [suggestionDurations, setSuggestionDurations] = useState<Record<string, number>>({});
+  const [focusedSuggestionId, setFocusedSuggestionId] = useState<string | null>(null);
+  const suggestionFileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingSuggestionRef = useRef<ReelEditorialSuggestion | null>(null);
+
+  // Manual overlay composer
+  const [ovImageDataUrl, setOvImageDataUrl] = useState<string | null>(null);
+  const [ovAtPhrase, setOvAtPhrase] = useState("");
+  const [ovStartSec, setOvStartSec] = useState("");
+  const [ovDuration, setOvDuration] = useState(4);
+  const [ovMode, setOvMode] = useState<ReelOverlayMode>("card");
+  const [ovLabel, setOvLabel] = useState("");
+  const [ovHideCaptions, setOvHideCaptions] = useState(false);
+  const [overlayBusy, setOverlayBusy] = useState(false);
+  const overlayFileInputRef = useRef<HTMLInputElement | null>(null);
+  const prevBgRunningRef = useRef<boolean>(false);
 
   // Editable config & hook
   const [hookTitle, setHookTitle] = useState("");
@@ -271,6 +343,19 @@ export function MontagePage({
       setUploadTargetItemId("");
     }
   }, [linkedItem?.id, embedded]);
+
+  // Active background auto-produce / AI analysis job for current reel
+  const activeBgReelJob = useMemo<AgentBackgroundJob | null>(() => {
+    if (!detail?.slug) return null;
+    const matching = backgroundJobs.filter(
+      (j) =>
+        (j.kind === "reel_auto_produce" || j.kind === "reel_analyze") &&
+        (j.reelSlug === detail.slug || (detail.itemId && j.itemId === detail.itemId))
+    );
+    return matching.find((j) => j.status === "running") ?? matching[0] ?? null;
+  }, [backgroundJobs, detail?.slug, detail?.itemId]);
+
+  const isBgReelRunning = activeBgReelJob?.status === "running";
 
   // Sync initialSlug / linkedItem prop changes against known projects
   useEffect(() => {
@@ -377,9 +462,12 @@ export function MontagePage({
     async (slug: string, keepMediaTab = false) => {
       setLoadingDetail(true);
       try {
-        const data = await apiJson<ReelProjectDetail>(`/api/reels/${encodeURIComponent(slug)}`);
-        syncDetailState(data, keepMediaTab);
-        return data;
+      const loaded = await apiJson<ReelProjectDetail>(`/api/reels/${encodeURIComponent(slug)}`);
+      syncDetailState(loaded, keepMediaTab);
+      if (!keepMediaTab) {
+        setRightTab(loaded.analysis ? "review" : "revise");
+      }
+      return loaded;
       } catch (error) {
         showToast("err", `Не удалось открыть проект «${slug}»: ${error instanceof Error ? error.message : String(error)}`);
         return null;
@@ -505,6 +593,44 @@ export function MontagePage({
     }
   }, [liveLogs, logsExpanded]);
 
+  // Refresh detail & projects automatically when background auto-produce / AI review finishes
+  useEffect(() => {
+    const wasRunning = prevBgRunningRef.current;
+    prevBgRunningRef.current = isBgReelRunning;
+    if (wasRunning && !isBgReelRunning && detail?.slug) {
+      void loadProjects(detail.slug);
+      void loadProjectDetail(detail.slug, true).then((fresh) => {
+        if (fresh?.analysis) {
+          setRightTab("review");
+        }
+        if (fresh?.hasOutput) {
+          setMediaTab("output");
+        }
+      });
+      void onRefreshPlan?.();
+      if (activeBgReelJob?.status === "success") {
+        showToast(
+          "ok",
+          activeBgReelJob.kind === "reel_analyze"
+            ? "Разбор ИИ готов"
+            : "Авто-монтаж и разбор готовы"
+        );
+      } else if (activeBgReelJob?.status === "error" && activeBgReelJob.error) {
+        showToast("err", activeBgReelJob.error);
+      }
+    }
+  }, [
+    isBgReelRunning,
+    detail?.slug,
+    activeBgReelJob?.status,
+    activeBgReelJob?.kind,
+    activeBgReelJob?.error,
+    loadProjects,
+    loadProjectDetail,
+    onRefreshPlan,
+    showToast,
+  ]);
+
   // Intake actions
   const handleScanIntake = async () => {
     setScanningIntake(true);
@@ -533,12 +659,16 @@ export function MontagePage({
     }
   };
 
-  const handleImportCandidate = async (candidate: IntakeScanCandidate) => {
+  const handleImportCandidate = async (
+    candidate: IntakeScanCandidate,
+    forceAutoProduce = false
+  ) => {
     const binding = candidateBindings[candidate.filePath] ?? {
       itemId: candidate.suggestedItemId ?? "",
       slug: candidate.suggestedSlug ?? "",
       copyMode: "move" as const,
     };
+    const shouldAuto = forceAutoProduce || autoProduceOnDrop;
     setImportingPath(candidate.filePath);
     try {
       const imported = await apiJson<ReelProjectDetail>("/api/reels/intake/import", {
@@ -548,13 +678,22 @@ export function MontagePage({
           itemId: binding.itemId || undefined,
           slug: binding.slug.trim() || undefined,
           copyMode: binding.copyMode,
+          spontaneous: !binding.itemId,
+          projectId,
+          autoProduce: shouldAuto,
         }),
       });
       setCandidates((prev) => prev.filter((c) => c.filePath !== candidate.filePath));
-      await loadProjects(imported.slug);
+      await Promise.all([loadProjects(imported.slug), onRefreshPlan?.(), onRefreshJobs?.()]);
+      if (imported.itemId) onSelectItemId?.(imported.itemId);
       setSelectedSlug(imported.slug);
       syncDetailState(imported);
-      showToast("ok", `Видео импортировано в проект «${imported.slug}»`);
+      showToast(
+        "ok",
+        shouldAuto
+          ? `Видео добавлено · запущен авто-монтаж и разбор ИИ`
+          : `Видео импортировано в проект «${imported.slug}»`
+      );
     } catch (error) {
       showToast("err", `Не удалось импортировать файл: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
@@ -567,18 +706,30 @@ export function MontagePage({
     try {
       const form = new FormData();
       form.append("video", file);
-      if (uploadTargetItemId) form.append("itemId", uploadTargetItemId);
+      if (uploadTargetItemId) {
+        form.append("itemId", uploadTargetItemId);
+      } else {
+        form.append("spontaneous", "true");
+      }
+      if (projectId) form.append("projectId", projectId);
       if (uploadTargetSlug.trim()) form.append("slug", uploadTargetSlug.trim());
+      if (autoProduceOnDrop) form.append("autoProduce", "true");
 
       const imported = await apiJson<ReelProjectDetail>("/api/reels/intake/upload", {
         method: "POST",
         body: form,
       });
       setUploadTargetSlug("");
-      await loadProjects(imported.slug);
+      await Promise.all([loadProjects(imported.slug), onRefreshPlan?.(), onRefreshJobs?.()]);
+      if (imported.itemId) onSelectItemId?.(imported.itemId);
       setSelectedSlug(imported.slug);
       syncDetailState(imported);
-      showToast("ok", `Загружен файл «${file.name}» → проект «${imported.slug}»`);
+      showToast(
+        "ok",
+        autoProduceOnDrop
+          ? `Видео «${file.name}» загружено · запущен авто-монтаж`
+          : `Загружен файл «${file.name}»`
+      );
     } catch (error) {
       showToast("err", `Ошибка загрузки видео: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
@@ -600,13 +751,22 @@ export function MontagePage({
               itemId: uploadTargetItemId || undefined,
               slug: uploadTargetSlug.trim() || undefined,
               copyMode: "copy",
+              spontaneous: !uploadTargetItemId,
+              projectId,
+              autoProduce: autoProduceOnDrop,
             }),
           });
           setUploadTargetSlug("");
-          await loadProjects(imported.slug);
+          await Promise.all([loadProjects(imported.slug), onRefreshPlan?.(), onRefreshJobs?.()]);
+          if (imported.itemId) onSelectItemId?.(imported.itemId);
           setSelectedSlug(imported.slug);
           syncDetailState(imported);
-          showToast("ok", `Видео «${basename(picked)}» добавлено в проект «${imported.slug}»`);
+          showToast(
+            "ok",
+            autoProduceOnDrop
+              ? `Видео «${basename(picked)}» добавлено · запущен авто-монтаж`
+              : `Видео «${basename(picked)}» добавлено`
+          );
         } catch (error) {
           showToast("err", `Ошибка импорта: ${error instanceof Error ? error.message : String(error)}`);
         } finally {
@@ -703,12 +863,231 @@ export function MontagePage({
         { method: "POST" }
       );
       syncDetailState(updated, true);
-      await loadProjects(updated.slug);
+      await Promise.all([loadProjects(updated.slug), onRefreshPlan?.()]);
       showToast("ok", "Ролик принят. Статус: Смонтировано");
     } catch (error) {
       showToast("err", `Ошибка при принятии: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       setAccepting(false);
+    }
+  };
+
+  const handlePromoteToPlan = async () => {
+    if (!detail?.itemId || promotingToPlan) return;
+    setPromotingToPlan(true);
+    try {
+      await apiJson(`/api/plan/items/${encodeURIComponent(detail.itemId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ inPlan: true }),
+      });
+      await Promise.all([
+        loadProjectDetail(detail.slug, true),
+        loadProjects(detail.slug),
+        onRefreshPlan?.(),
+      ]);
+      showToast("ok", "Добавлено в План");
+    } catch (error) {
+      showToast("err", `Не удалось добавить в План: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setPromotingToPlan(false);
+    }
+  };
+
+  const handleStartAutoProduce = async () => {
+    if (!detail) return;
+    setAutoProducing(true);
+    try {
+      await apiJson(`/api/reels/${encodeURIComponent(detail.slug)}/auto-produce`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      await onRefreshJobs?.();
+      showToast("info", "Запущен авто-монтаж и разбор ИИ в фоне");
+    } catch (error) {
+      showToast("err", `Не удалось запустить авто-монтаж: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setAutoProducing(false);
+    }
+  };
+
+  const handleStartAnalyze = async () => {
+    if (!detail) return;
+    setAnalyzing(true);
+    try {
+      await apiJson(`/api/reels/${encodeURIComponent(detail.slug)}/analyze`, {
+        method: "POST",
+        body: JSON.stringify({ background: true }),
+      });
+      await onRefreshJobs?.();
+      showToast("info", "ИИ-редактор анализирует текст и кадры...");
+    } catch (error) {
+      showToast("err", `Не удалось запустить разбор: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const handleSuggestionAction = async (
+    suggestionId: string,
+    action: "apply" | "dismiss" | "reopen"
+  ) => {
+    if (!detail) return;
+    setSuggestionBusyId(suggestionId);
+    try {
+      const res = await apiJson<{ analysis: ReelAnalysis; detail: ReelProjectDetail }>(
+        `/api/reels/${encodeURIComponent(detail.slug)}/suggestions/${encodeURIComponent(suggestionId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ action }),
+        }
+      );
+      syncDetailState(res.detail, true);
+      if (action === "apply") {
+        showToast("ok", "Совет применён · нажмите «Собрать» для обновления видео");
+      } else if (action === "reopen") {
+        showToast("info", "Совет возвращён");
+      }
+    } catch (error) {
+      showToast("err", `Ошибка: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setSuggestionBusyId(null);
+    }
+  };
+
+  const attachScreenshotToSuggestion = async (
+    suggestion: ReelEditorialSuggestion,
+    imageDataUrl: string
+  ) => {
+    if (!detail) return;
+    setSuggestionBusyId(suggestion.id);
+    try {
+      const mode = suggestionModes[suggestion.id] ?? suggestion.overlayMode ?? "card";
+      const duration = suggestionDurations[suggestion.id] ?? suggestion.durationSec ?? 4;
+      const res = await apiJson<{ overlay: ReelOverlay; detail: ReelProjectDetail }>(
+        `/api/reels/${encodeURIComponent(detail.slug)}/overlays`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            imageDataUrl,
+            atPhrase: suggestion.phrase ?? undefined,
+            duration,
+            mode,
+            label: suggestion.title,
+            suggestionId: suggestion.id,
+          }),
+        }
+      );
+      syncDetailState(res.detail, true);
+      showToast("ok", "Скриншот добавлен · нажмите «Собрать» для обновления ролика");
+    } catch (error) {
+      showToast("err", `Не удалось добавить скриншот: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setSuggestionBusyId(null);
+    }
+  };
+
+  const readFileAsDataUrl = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") resolve(reader.result);
+        else reject(new Error("Не удалось прочитать изображение"));
+      };
+      reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
+      reader.readAsDataURL(file);
+    });
+
+  const handleSuggestionPaste = async (
+    e: React.ClipboardEvent,
+    suggestion: ReelEditorialSuggestion
+  ) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.type.startsWith("image/")) {
+        const file = item.getAsFile();
+        if (file) {
+          e.preventDefault();
+          const dataUrl = await readFileAsDataUrl(file);
+          await attachScreenshotToSuggestion(suggestion, dataUrl);
+          return;
+        }
+      }
+    }
+  };
+
+  const handleAddManualOverlay = async () => {
+    if (!detail) return;
+    if (!ovImageDataUrl) {
+      showToast("err", "Выберите изображение или вставьте скриншот через Cmd+V");
+      return;
+    }
+    if (!ovAtPhrase.trim() && !ovStartSec.trim()) {
+      showToast("err", "Укажите фразу из речи или секунду начала");
+      return;
+    }
+    setOverlayBusy(true);
+    try {
+      const parsedStart = ovStartSec.trim() ? Number.parseFloat(ovStartSec) : undefined;
+      const res = await apiJson<{ overlay: ReelOverlay; detail: ReelProjectDetail }>(
+        `/api/reels/${encodeURIComponent(detail.slug)}/overlays`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            imageDataUrl: ovImageDataUrl,
+            atPhrase: ovAtPhrase.trim() || undefined,
+            startSec: parsedStart !== undefined && !Number.isNaN(parsedStart) ? parsedStart : undefined,
+            duration: ovDuration,
+            mode: ovMode,
+            label: ovLabel.trim() || undefined,
+            hideCaptions: ovHideCaptions,
+          }),
+        }
+      );
+      syncDetailState(res.detail, true);
+      setOvImageDataUrl(null);
+      setOvAtPhrase("");
+      setOvStartSec("");
+      setOvLabel("");
+      showToast("ok", "Скриншот добавлен в монтаж");
+    } catch (error) {
+      showToast("err", `Ошибка добавления: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setOverlayBusy(false);
+    }
+  };
+
+  const handleUpdateOverlay = async (
+    overlayId: string,
+    patch: { mode?: ReelOverlayMode; duration?: number; hideCaptions?: boolean }
+  ) => {
+    if (!detail) return;
+    try {
+      const res = await apiJson<{ overlay: ReelOverlay; detail: ReelProjectDetail }>(
+        `/api/reels/${encodeURIComponent(detail.slug)}/overlays/${encodeURIComponent(overlayId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(patch),
+        }
+      );
+      syncDetailState(res.detail, true);
+    } catch (error) {
+      showToast("err", `Не удалось обновить вставку: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
+  const handleDeleteOverlay = async (overlayId: string) => {
+    if (!detail) return;
+    try {
+      const updated = await apiJson<ReelProjectDetail>(
+        `/api/reels/${encodeURIComponent(detail.slug)}/overlays/${encodeURIComponent(overlayId)}`,
+        { method: "DELETE" }
+      );
+      syncDetailState(updated, true);
+      showToast("info", "Скриншот удалён");
+    } catch (error) {
+      showToast("err", `Не удалось удалить: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
 
@@ -899,6 +1278,10 @@ export function MontagePage({
     activeJob?.status === "queued";
 
   const activeDropList = localConfig.cut?.drop ?? detail?.localConfig?.cut?.drop ?? [];
+  const activeOverlays: ReelOverlay[] = detail?.localConfig?.overlays ?? [];
+  const openSuggestionsCount = (detail?.analysis?.suggestions ?? []).filter(
+    (s) => s.status === "open"
+  ).length;
   const localFixEntries = Object.entries(localConfig.fixes ?? {});
 
   const zoomEnabled = (effectiveConfig.zoom?.punch ?? 1.15) > 1.001;
@@ -913,7 +1296,9 @@ export function MontagePage({
       }t=${mediaCacheBust}`
     : "";
   const sheetMediaUrl = detail
-    ? `/api/reels/${encodeURIComponent(detail.slug)}/media/sheet?t=${mediaCacheBust}`
+    ? `/api/reels/${encodeURIComponent(detail.slug)}/media/${
+        detail.sheetImage ? "sheet" : "source_sheet"
+      }?t=${mediaCacheBust}`
     : "";
   const coverMediaUrl = detail
     ? `/api/reels/${encodeURIComponent(detail.slug)}/media/cover?t=${mediaCacheBust}`
@@ -1032,7 +1417,7 @@ export function MontagePage({
             <div className="min-w-0">
               <h1 className="text-sm font-semibold text-white">Монтаж</h1>
               <p className="text-[11.5px] text-slate-400 truncate">
-                Перетащи видео сюда или нажми «Файлы загружены»
+                Закинь видео — соберу и дам советы редактора
               </p>
             </div>
           </div>
@@ -1056,7 +1441,7 @@ export function MontagePage({
               onChange={(e) => setUploadTargetItemId(e.target.value)}
               className="h-8.5 max-w-[190px] rounded-lg border border-[#263656] bg-[#0f172a] px-2.5 text-xs text-slate-200 focus:border-amber-400 focus:outline-none"
             >
-              <option value="">Новый рилс (авто-слаг)</option>
+              <option value="">Без плана (быстрый)</option>
               {reelItems
                 .filter((it) => it.status !== "published")
                 .map((it) => (
@@ -1065,6 +1450,20 @@ export function MontagePage({
                   </option>
                 ))}
             </select>
+
+            <label
+              title="Сразу расшифровать, разобрать ИИ и собрать первый ролик"
+              className="inline-flex h-8.5 items-center gap-1.5 rounded-lg border border-[#263656] bg-[#0f172a] px-2.5 text-xs text-slate-300 cursor-pointer select-none"
+            >
+              <input
+                type="checkbox"
+                data-testid="intake-autoproduce-toggle"
+                checked={autoProduceOnDrop}
+                onChange={(e) => setAutoProduceOnDrop(e.target.checked)}
+                className="h-3.5 w-3.5 rounded accent-amber-400"
+              />
+              Авто-монтаж
+            </label>
 
             <button
               type="button"
@@ -1156,7 +1555,7 @@ export function MontagePage({
                         }
                         className="h-8 rounded-lg border border-[#263656] bg-[#131e33] px-2 text-xs text-slate-200 focus:border-amber-400 focus:outline-none"
                       >
-                        <option value="">Новый проект (без привязки)</option>
+                        <option value="">Без плана (быстрый рилс)</option>
                         {reelItems.map((it) => (
                           <option key={it.id} value={it.id}>
                             {it.title}
@@ -1397,7 +1796,7 @@ export function MontagePage({
                     [
                       { id: "output", label: "Ролик", available: detail.hasOutput },
                       { id: "source", label: "Исходник", available: detail.sourceVideos.length > 0 },
-                      { id: "sheet", label: "Кадры", available: Boolean(detail.sheetImage) },
+                      { id: "sheet", label: "Кадры", available: Boolean(detail.sheetImage || detail.sourceSheetImage) },
                       { id: "cover", label: "Обложка", available: Boolean(detail.coverImage) },
                     ] as const
                   ).map((t) => (
@@ -1505,17 +1904,17 @@ export function MontagePage({
                   ))}
 
                 {mediaTab === "sheet" &&
-                  (detail.sheetImage ? (
+                  (detail.sheetImage || detail.sourceSheetImage ? (
                     <img
                       key={`sheet-${detail.slug}-${mediaCacheBust}`}
                       data-testid="reel-sheet-image"
                       src={sheetMediaUrl}
-                      alt="Контакт-лист 6 кадров"
+                      alt="Раскадровка"
                       className="h-full w-full object-contain bg-black"
                     />
                   ) : (
                     <div className="p-6 text-center text-xs text-slate-400">
-                      Контакт-лист появится после первой сборки ролика.
+                      Кадры появятся после расшифровки или сборки.
                     </div>
                   ))}
 
@@ -1617,20 +2016,68 @@ export function MontagePage({
             </div>
           </div>
 
-          {/* RIGHT COLUMN: ACTIONS, REVIEW, TRANSCRIPT & CONFIG */}
+          {/* RIGHT COLUMN: ACTIONS, REVIEW, OVERLAYS, TRANSCRIPT & CONFIG */}
           <div className="space-y-4 xl:col-span-7">
+            {/* Background autopilot status banner */}
+            {isBgReelRunning && activeBgReelJob && (
+              <div
+                data-testid="reel-autopilot-banner"
+                className="rounded-2xl border border-amber-400/35 bg-amber-400/10 p-3.5 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 font-semibold text-amber-200">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+                    <span>{activeBgReelJob.stage || "Авто-монтаж в фоне..."}</span>
+                  </div>
+                  <span className="font-mono text-amber-300">
+                    {Math.round(activeBgReelJob.progress ?? 0)}%
+                  </span>
+                </div>
+                <div className="h-1.5 overflow-hidden rounded-full bg-[#1a253b]">
+                  <div
+                    className="h-full rounded-full bg-amber-400 transition-all duration-300"
+                    style={{ width: `${Math.min(100, Math.max(6, activeBgReelJob.progress ?? 0))}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
             {/* Action header card */}
             <div className="rounded-2xl border border-[#263656] bg-[#131e33] p-4">
               <div className="flex flex-col gap-3">
                 <div className="flex items-center justify-between gap-2">
-                  <h2 className="truncate text-base font-semibold text-white">
-                    {detail.itemTitle || detail.slug}
-                  </h2>
-                  {detail.itemStatus && (
-                    <span className="shrink-0 rounded-full border border-blue-500/30 bg-blue-500/15 px-2.5 py-0.5 text-[11px] font-medium text-blue-300">
-                      {CONTENT_STATUS_LABELS[detail.itemStatus]}
-                    </span>
-                  )}
+                  <div className="flex items-center gap-2 min-w-0">
+                    <h2 className="truncate text-base font-semibold text-white">
+                      {detail.itemTitle || detail.slug}
+                    </h2>
+                    {detail.itemId && detail.inPlan === false && (
+                      <span
+                        data-testid="montage-spontaneous-badge"
+                        className="shrink-0 rounded-full border border-amber-400/30 bg-amber-400/12 px-2 py-0.5 text-[10.5px] font-medium text-amber-300"
+                      >
+                        Без плана
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {detail.itemId && detail.inPlan === false && (
+                      <button
+                        type="button"
+                        data-testid="montage-promote-to-plan-btn"
+                        disabled={promotingToPlan}
+                        onClick={() => void handlePromoteToPlan()}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-400/30 bg-amber-400/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-300 hover:bg-amber-400/20 disabled:opacity-50 cursor-pointer"
+                      >
+                        <CalendarPlus className="h-3 w-3" />
+                        В план
+                      </button>
+                    )}
+                    {detail.itemStatus && (
+                      <span className="rounded-full border border-blue-500/30 bg-blue-500/15 px-2.5 py-0.5 text-[11px] font-medium text-blue-300">
+                        {CONTENT_STATUS_LABELS[detail.itemStatus]}
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -1652,7 +2099,7 @@ export function MontagePage({
                   <button
                     type="button"
                     data-testid="reel-render-btn"
-                    disabled={isJobActive}
+                    disabled={isJobActive || isBgReelRunning}
                     onClick={() => void handleRunStep("render", true)}
                     className="inline-flex h-8.5 items-center gap-1.5 rounded-lg bg-amber-400 px-3 text-xs font-semibold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
                   >
@@ -1666,8 +2113,27 @@ export function MontagePage({
 
                   <button
                     type="button"
+                    data-testid="reel-analyze-btn"
+                    disabled={analyzing || autoProducing || isJobActive || isBgReelRunning}
+                    onClick={() =>
+                      void (detail.hasTranscript
+                        ? handleStartAnalyze()
+                        : handleStartAutoProduce())
+                    }
+                    className="inline-flex h-8.5 items-center gap-1.5 rounded-lg border border-amber-400/30 bg-amber-400/10 px-2.5 text-xs font-medium text-amber-200 transition hover:bg-amber-400/20 disabled:opacity-50 cursor-pointer"
+                  >
+                    {analyzing || autoProducing || isBgReelRunning ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Zap className="h-3.5 w-3.5 text-amber-400" />
+                    )}
+                    {detail.hasTranscript ? "Разбор ИИ" : "Авто-монтаж"}
+                  </button>
+
+                  <button
+                    type="button"
                     data-testid="reel-transcribe-btn"
-                    disabled={isJobActive}
+                    disabled={isJobActive || isBgReelRunning}
                     onClick={() => void handleRunStep("transcribe", false)}
                     className="inline-flex h-8.5 items-center gap-1.5 rounded-lg border border-[#263656] bg-[#0f172a] px-2.5 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:bg-[#1a2944] disabled:opacity-50 cursor-pointer"
                   >
@@ -1725,7 +2191,43 @@ export function MontagePage({
 
             {/* Sub-tabs container */}
             <div className="rounded-2xl border border-[#263656] bg-[#131e33] p-4">
-              <div className="mb-4 flex gap-1.5 border-b border-[#263656] pb-3">
+              <div className="mb-4 flex flex-wrap gap-1.5 border-b border-[#263656] pb-3">
+                <button
+                  type="button"
+                  data-testid="right-tab-review"
+                  onClick={() => setRightTab("review")}
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                    rightTab === "review"
+                      ? "bg-[#223454] text-white"
+                      : "text-slate-400 hover:bg-[#192742] hover:text-slate-200"
+                  }`}
+                >
+                  <Zap className="h-3.5 w-3.5 text-amber-400" />
+                  Советы ИИ
+                  {openSuggestionsCount > 0 && (
+                    <span className="rounded-full bg-amber-400/20 px-1.5 py-0.5 text-[10px] text-amber-300">
+                      {openSuggestionsCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  data-testid="right-tab-overlays"
+                  onClick={() => setRightTab("overlays")}
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                    rightTab === "overlays"
+                      ? "bg-[#223454] text-white"
+                      : "text-slate-400 hover:bg-[#192742] hover:text-slate-200"
+                  }`}
+                >
+                  <Layers className="h-3.5 w-3.5 text-violet-400" />
+                  Скриншоты
+                  {activeOverlays.length > 0 && (
+                    <span className="rounded-full bg-violet-500/20 px-1.5 py-0.5 text-[10px] text-violet-300">
+                      {activeOverlays.length}
+                    </span>
+                  )}
+                </button>
                 <button
                   type="button"
                   data-testid="right-tab-revise"
@@ -1768,9 +2270,748 @@ export function MontagePage({
                   }`}
                 >
                   <SlidersHorizontal className="h-3.5 w-3.5 text-emerald-400" />
-                  Параметры монтажа
+                  Параметры
                 </button>
               </div>
+
+              {/* Hidden file picker for inline suggestion screenshots */}
+              <input
+                ref={suggestionFileInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                className="hidden"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  const targetSug = pendingSuggestionRef.current;
+                  e.target.value = "";
+                  if (!file || !targetSug) return;
+                  try {
+                    const dataUrl = await readFileAsDataUrl(file);
+                    await attachScreenshotToSuggestion(targetSug, dataUrl);
+                  } catch {
+                    showToast("err", "Не удалось прочитать файл");
+                  }
+                }}
+              />
+
+              {/* TAB 0: AI EDITOR REVIEW & ACTIONABLE SUGGESTIONS */}
+              {rightTab === "review" && (
+                <div className="space-y-4" data-testid="reel-review-panel">
+                  {!detail.analysis ? (
+                    <div className="rounded-xl border border-dashed border-[#263656] bg-[#0f172a] p-7 text-center space-y-3">
+                      <p className="text-sm font-medium text-white">
+                        Разбор редактора ещё не готов
+                      </p>
+                      <p className="text-xs text-slate-400 max-w-md mx-auto">
+                        ИИ посмотрит расшифровку и кадры видео: поймёт идею, оценит начало, подскажет что подрезать и куда вставить скриншот.
+                      </p>
+                      <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                        {detail.hasTranscript ? (
+                          <button
+                            type="button"
+                            data-testid="reel-run-analyze-empty-btn"
+                            disabled={analyzing || isBgReelRunning}
+                            onClick={() => void handleStartAnalyze()}
+                            className="inline-flex items-center gap-2 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
+                          >
+                            {analyzing || isBgReelRunning ? (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : (
+                              <Zap className="h-4 w-4" />
+                            )}
+                            Разобрать ролик
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid="reel-run-autoproduce-empty-btn"
+                            disabled={autoProducing || isBgReelRunning}
+                            onClick={() => void handleStartAutoProduce()}
+                            className="inline-flex items-center gap-2 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
+                          >
+                            {autoProducing || isBgReelRunning ? (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : (
+                              <Zap className="h-4 w-4" />
+                            )}
+                            Авто-монтаж + разбор
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      {/* Idea Summary + IG Caption */}
+                      <div className="rounded-xl border border-[#263656] bg-[#0f172a] p-3.5 space-y-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                              Идея ролика
+                            </div>
+                            <p className="mt-1 text-xs leading-relaxed text-slate-200">
+                              {detail.analysis.summary || "Краткое резюме не заполнено."}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={analyzing || isBgReelRunning}
+                            onClick={() => void handleStartAnalyze()}
+                            className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-[#263656] bg-[#131e33] px-2.5 py-1 text-[11px] text-slate-300 hover:border-slate-500 hover:text-white disabled:opacity-50 cursor-pointer"
+                          >
+                            <RefreshCw className={`h-3 w-3 ${analyzing ? "animate-spin" : ""}`} />
+                            Обновить
+                          </button>
+                        </div>
+
+                        {detail.analysis.suggestedCaption && (
+                          <div className="rounded-lg border border-white/[0.06] bg-[#131e33] p-2.5 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-medium text-slate-400">
+                                Подпись для Instagram
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void navigator.clipboard.writeText(detail.analysis!.suggestedCaption);
+                                  setCopiedCaption(true);
+                                  setTimeout(() => setCopiedCaption(false), 1800);
+                                }}
+                                className="inline-flex items-center gap-1 text-[11px] text-amber-300 hover:text-amber-200 cursor-pointer"
+                              >
+                                {copiedCaption ? (
+                                  <>
+                                    <Check className="h-3 w-3" />
+                                    Скопировано
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-3 w-3" />
+                                    Копировать
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                            <p className="text-xs text-slate-200 whitespace-pre-wrap leading-relaxed">
+                              {detail.analysis.suggestedCaption}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Opening Hook Assessment & Visual Frame Notes */}
+                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                        {detail.analysis.hookAssessment && (
+                          <div className="rounded-xl border border-[#263656] bg-[#0f172a] p-3.5 space-y-1.5">
+                            <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+                              Начало ролика
+                            </div>
+                            <p className="text-xs leading-relaxed text-slate-200">
+                              {detail.analysis.hookAssessment}
+                            </p>
+                          </div>
+                        )}
+                        {detail.analysis.visualNotes && (
+                          <div className="rounded-xl border border-[#263656] bg-[#0f172a] p-3.5 space-y-1.5">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+                                Кадр и свет
+                              </span>
+                              {(detail.sheetImage || detail.sourceSheetImage) && (
+                                <button
+                                  type="button"
+                                  onClick={() => setMediaTab("sheet")}
+                                  className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-white cursor-pointer"
+                                >
+                                  <Eye className="h-3 w-3" />
+                                  Кадры
+                                </button>
+                              )}
+                            </div>
+                            <p className="text-xs leading-relaxed text-slate-200">
+                              {detail.analysis.visualNotes}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Actionable Editorial Suggestions */}
+                      <div className="space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                            Советы редактора ({detail.analysis.suggestions.length})
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isJobActive || isBgReelRunning}
+                            onClick={() => void handleRunStep("render", true)}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
+                          >
+                            <Wand2 className="h-3.5 w-3.5" />
+                            Пересобрать с правками
+                          </button>
+                        </div>
+
+                        {detail.analysis.suggestions.length === 0 ? (
+                          <div className="rounded-xl border border-dashed border-[#263656] bg-[#0f172a] p-4 text-center text-xs text-slate-400">
+                            Критичных правок нет — ролик уже смотрится бодро.
+                          </div>
+                        ) : (
+                          <div className="space-y-2.5">
+                            {detail.analysis.suggestions.map((sug) => {
+                              const meta = SUGGESTION_KIND_META[sug.kind] ?? SUGGESTION_KIND_META.hook_tip;
+                              const isBusy = suggestionBusyId === sug.id;
+                              const isApplied = sug.status === "applied";
+                              const isDismissed = sug.status === "dismissed";
+                              const linkedOverlay = sug.appliedOverlayId
+                                ? activeOverlays.find((o) => o.id === sug.appliedOverlayId)
+                                : null;
+                              const chosenMode =
+                                suggestionModes[sug.id] ?? sug.overlayMode ?? "card";
+                              const chosenDur =
+                                suggestionDurations[sug.id] ?? sug.durationSec ?? 4;
+
+                              return (
+                                <div
+                                  key={sug.id}
+                                  data-testid={`reel-suggestion-${sug.id}`}
+                                  tabIndex={sug.kind === "screenshot" ? 0 : undefined}
+                                  onFocus={() => setFocusedSuggestionId(sug.id)}
+                                  onPaste={(e) => {
+                                    if (sug.kind === "screenshot") {
+                                      void handleSuggestionPaste(e, sug);
+                                    }
+                                  }}
+                                  className={`rounded-xl border p-3.5 space-y-2.5 transition ${
+                                    isDismissed
+                                      ? "border-white/[0.05] bg-[#0d1424]/50 opacity-55"
+                                      : isApplied
+                                      ? "border-emerald-500/35 bg-emerald-500/8"
+                                      : focusedSuggestionId === sug.id && sug.kind === "screenshot"
+                                      ? "border-amber-400/50 bg-[#0f172a]"
+                                      : "border-[#263656] bg-[#0f172a]"
+                                  }`}
+                                >
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                      <span
+                                        className={`rounded-md border px-2 py-0.5 text-[10.5px] font-semibold ${meta.badgeClass}`}
+                                      >
+                                        {meta.label}
+                                      </span>
+                                      <span className="text-xs font-semibold text-white">
+                                        {sug.title}
+                                      </span>
+                                      {isApplied && (
+                                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-300">
+                                          <Check className="h-3 w-3" />
+                                          Применено
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      {isDismissed ? (
+                                        <button
+                                          type="button"
+                                          disabled={isBusy}
+                                          onClick={() => void handleSuggestionAction(sug.id, "reopen")}
+                                          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-slate-400 hover:text-white cursor-pointer"
+                                        >
+                                          <RotateCcw className="h-3 w-3" />
+                                          Вернуть
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          disabled={isBusy}
+                                          onClick={() => void handleSuggestionAction(sug.id, "dismiss")}
+                                          className="rounded-md p-1 text-slate-500 hover:text-slate-200 cursor-pointer"
+                                          title="Скрыть совет"
+                                        >
+                                          <X className="h-3.5 w-3.5" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  {sug.reason && (
+                                    <p className="text-xs leading-relaxed text-slate-300">
+                                      {sug.reason}
+                                    </p>
+                                  )}
+
+                                  {sug.phrase && (
+                                    <div className="rounded-lg border border-white/[0.06] bg-[#131e33] px-2.5 py-1.5 text-[11.5px] text-slate-300">
+                                      <span className="text-slate-500">Фраза: </span>
+                                      «{sug.phrase}»
+                                    </div>
+                                  )}
+
+                                  {sug.kind === "screenshot" && sug.screenshotIdea && (
+                                    <div className="text-[11.5px] text-amber-200/90">
+                                      Что показать: {sug.screenshotIdea}
+                                    </div>
+                                  )}
+
+                                  {/* Linked screenshot preview if already attached */}
+                                  {linkedOverlay && (
+                                    <div className="flex items-center justify-between gap-3 rounded-lg border border-emerald-500/25 bg-[#101c2e] p-2">
+                                      <div className="flex items-center gap-2.5 min-w-0">
+                                        <img
+                                          src={`/api/reels/${encodeURIComponent(detail.slug)}/media/overlay?file=${encodeURIComponent(basename(linkedOverlay.file))}&t=${mediaCacheBust}`}
+                                          alt=""
+                                          className="h-12 w-12 rounded-md object-cover bg-black border border-white/[0.08]"
+                                        />
+                                        <div className="text-[11px] text-slate-300 truncate">
+                                          <div className="font-medium text-emerald-300">
+                                            {linkedOverlay.mode === "fullscreen" ? "На весь экран" : "Карточка"} · {linkedOverlay.duration ?? 4}с
+                                          </div>
+                                          <div className="text-slate-400 truncate">
+                                            {linkedOverlay.at_phrase || "По таймкоду"}
+                                          </div>
+                                        </div>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleDeleteOverlay(linkedOverlay.id)}
+                                        className="rounded-md p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-300 cursor-pointer"
+                                        title="Убрать скриншот"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  )}
+
+                                  {/* Action bar */}
+                                  {!isDismissed && (
+                                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                      {sug.kind === "cut" && sug.phrase && (
+                                        <button
+                                          type="button"
+                                          data-testid={`reel-suggestion-apply-${sug.id}`}
+                                          disabled={isBusy}
+                                          onClick={() =>
+                                            void handleSuggestionAction(
+                                              sug.id,
+                                              isApplied ? "reopen" : "apply"
+                                            )
+                                          }
+                                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                                            isApplied
+                                              ? "border border-white/[0.1] bg-[#131e33] text-slate-300 hover:text-white"
+                                              : "bg-rose-500/20 border border-rose-500/40 text-rose-200 hover:bg-rose-500/30"
+                                          }`}
+                                        >
+                                          {isBusy ? (
+                                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                          ) : isApplied ? (
+                                            <RotateCcw className="h-3.5 w-3.5" />
+                                          ) : (
+                                            <Scissors className="h-3.5 w-3.5" />
+                                          )}
+                                          {isApplied ? "Вернуть фразу" : "Вырезать"}
+                                        </button>
+                                      )}
+
+                                      {sug.kind === "screenshot" && !linkedOverlay && (
+                                        <>
+                                          <div className="inline-flex rounded-lg border border-[#263656] bg-[#131e33] p-0.5 text-[11px]">
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setSuggestionModes((prev) => ({
+                                                  ...prev,
+                                                  [sug.id]: "card",
+                                                }))
+                                              }
+                                              className={`rounded-md px-2 py-0.5 cursor-pointer ${
+                                                chosenMode === "card"
+                                                  ? "bg-[#263656] text-white"
+                                                  : "text-slate-400 hover:text-slate-200"
+                                              }`}
+                                            >
+                                              Карточка
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setSuggestionModes((prev) => ({
+                                                  ...prev,
+                                                  [sug.id]: "fullscreen",
+                                                }))
+                                              }
+                                              className={`rounded-md px-2 py-0.5 cursor-pointer ${
+                                                chosenMode === "fullscreen"
+                                                  ? "bg-[#263656] text-white"
+                                                  : "text-slate-400 hover:text-slate-200"
+                                              }`}
+                                            >
+                                              Весь экран
+                                            </button>
+                                          </div>
+
+                                          <select
+                                            aria-label="Длительность показа"
+                                            value={chosenDur}
+                                            onChange={(e) =>
+                                              setSuggestionDurations((prev) => ({
+                                                ...prev,
+                                                [sug.id]: Number(e.target.value),
+                                              }))
+                                            }
+                                            className="h-7 rounded-lg border border-[#263656] bg-[#131e33] px-2 text-[11px] text-slate-200"
+                                          >
+                                            {[2.5, 3, 4, 5, 6].map((sec) => (
+                                              <option key={sec} value={sec}>
+                                                {sec} сек
+                                              </option>
+                                            ))}
+                                          </select>
+
+                                          <button
+                                            type="button"
+                                            data-testid={`reel-suggestion-screenshot-${sug.id}`}
+                                            disabled={isBusy}
+                                            onClick={() => {
+                                              pendingSuggestionRef.current = sug;
+                                              suggestionFileInputRef.current?.click();
+                                            }}
+                                            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400/18 border border-amber-400/40 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-400/28 disabled:opacity-50 cursor-pointer"
+                                          >
+                                            {isBusy ? (
+                                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                            ) : (
+                                              <ImageIcon className="h-3.5 w-3.5" />
+                                            )}
+                                            Вставить скрин
+                                          </button>
+                                          <span className="text-[11px] text-slate-500">
+                                            или кликни и Cmd+V
+                                          </span>
+                                        </>
+                                      )}
+
+                                      {(sug.kind === "framing" || sug.kind === "pacing") &&
+                                        sug.configPatch &&
+                                        Object.keys(sug.configPatch).length > 0 && (
+                                          <button
+                                            type="button"
+                                            data-testid={`reel-suggestion-apply-${sug.id}`}
+                                            disabled={isBusy || isApplied}
+                                            onClick={() => void handleSuggestionAction(sug.id, "apply")}
+                                            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500/20 border border-sky-500/40 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/30 disabled:opacity-50 cursor-pointer"
+                                          >
+                                            {isBusy ? (
+                                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                            ) : (
+                                              <Check className="h-3.5 w-3.5" />
+                                            )}
+                                            {isApplied ? "Применено" : "Применить"}
+                                          </button>
+                                        )}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {/* TAB 0.5: SCREENSHOT OVERLAYS MANAGER */}
+              {rightTab === "overlays" && (
+                <div className="space-y-4" data-testid="reel-overlays-panel">
+                  {/* Add new screenshot overlay */}
+                  <div
+                    className="rounded-xl border border-[#263656] bg-[#0f172a] p-4 space-y-3"
+                    onPaste={async (e) => {
+                      const items = e.clipboardData?.items;
+                      if (!items) return;
+                      for (let i = 0; i < items.length; i++) {
+                        if (items[i].type.startsWith("image/")) {
+                          const file = items[i].getAsFile();
+                          if (file) {
+                            e.preventDefault();
+                            setOvImageDataUrl(await readFileAsDataUrl(file));
+                            showToast("info", "Скриншот вставлен из буфера");
+                            return;
+                          }
+                        }
+                      }
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-white">
+                        Добавить скриншот в видео
+                      </span>
+                      <div>
+                        <input
+                          ref={overlayFileInputRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          className="hidden"
+                          onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = "";
+                            if (f) setOvImageDataUrl(await readFileAsDataUrl(f));
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => overlayFileInputRef.current?.click()}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#263656] bg-[#131e33] px-2.5 py-1 text-[11px] text-slate-200 hover:border-slate-500 cursor-pointer"
+                        >
+                          <ImageIcon className="h-3.5 w-3.5 text-amber-400" />
+                          Выбрать картинку
+                        </button>
+                      </div>
+                    </div>
+
+                    {ovImageDataUrl ? (
+                      <div className="relative inline-flex items-center gap-3 rounded-xl border border-amber-400/35 bg-[#131e33] p-2">
+                        <img
+                          src={ovImageDataUrl}
+                          alt=""
+                          className="h-20 w-auto rounded-lg object-contain bg-black"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setOvImageDataUrl(null)}
+                          className="rounded-md bg-slate-900/90 p-1 text-slate-300 hover:bg-rose-500/80 hover:text-white cursor-pointer"
+                          aria-label="Убрать изображение"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <div
+                        tabIndex={0}
+                        className="rounded-xl border border-dashed border-[#2c4066] bg-[#131e33]/60 px-4 py-4 text-center text-xs text-slate-400 cursor-pointer hover:border-amber-400/50"
+                        onClick={() => overlayFileInputRef.current?.click()}
+                      >
+                        Нажми, чтобы выбрать скриншот, или вставь из буфера (Cmd+V)
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <label className="text-[11px] text-slate-400">
+                          На какой фразе показать
+                        </label>
+                        <input
+                          type="text"
+                          data-testid="overlay-phrase-input"
+                          value={ovAtPhrase}
+                          onChange={(e) => setOvAtPhrase(e.target.value)}
+                          placeholder="Первые 3–5 слов из речи..."
+                          className="h-8.5 w-full rounded-lg border border-[#263656] bg-[#131e33] px-2.5 text-xs text-white placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="text-[11px] text-slate-400">
+                          Или выбрать реплику
+                        </label>
+                        <select
+                          value=""
+                          onChange={(e) => {
+                            if (e.target.value) setOvAtPhrase(e.target.value);
+                          }}
+                          className="h-8.5 w-full rounded-lg border border-[#263656] bg-[#131e33] px-2 text-xs text-slate-200 focus:border-amber-400 focus:outline-none"
+                        >
+                          <option value="">Из расшифровки...</option>
+                          {(detail.transcript?.segments ?? []).map((s, i) => {
+                            const txt = s.text.trim();
+                            const preview = txt.split(/\s+/).slice(0, 6).join(" ");
+                            return (
+                              <option key={s.id ?? i} value={preview}>
+                                [{formatTimestamp(s.start)}] {preview}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="inline-flex rounded-lg border border-[#263656] bg-[#131e33] p-0.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setOvMode("card")}
+                            className={`rounded-md px-2.5 py-1 cursor-pointer ${
+                              ovMode === "card"
+                                ? "bg-[#263656] text-white font-medium"
+                                : "text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            Карточка
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setOvMode("fullscreen")}
+                            className={`rounded-md px-2.5 py-1 cursor-pointer ${
+                              ovMode === "fullscreen"
+                                ? "bg-[#263656] text-white font-medium"
+                                : "text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            На весь экран
+                          </button>
+                        </div>
+
+                        <label className="inline-flex items-center gap-1.5 text-xs text-slate-300">
+                          <span>Показ</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={15}
+                            step={0.5}
+                            value={ovDuration}
+                            onChange={(e) => setOvDuration(Number(e.target.value) || 4)}
+                            className="h-7.5 w-16 rounded-lg border border-[#263656] bg-[#131e33] px-2 text-xs text-white"
+                          />
+                          <span className="text-slate-400">сек</span>
+                        </label>
+
+                        <label className="inline-flex items-center gap-1.5 text-xs text-slate-300">
+                          <span className="text-slate-400">или с</span>
+                          <input
+                            type="number"
+                            min={0}
+                            step={0.5}
+                            placeholder="сек"
+                            value={ovStartSec}
+                            onChange={(e) => setOvStartSec(e.target.value)}
+                            className="h-7.5 w-16 rounded-lg border border-[#263656] bg-[#131e33] px-2 text-xs text-white placeholder:text-slate-500"
+                          />
+                        </label>
+
+                        <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={ovHideCaptions}
+                            onChange={(e) => setOvHideCaptions(e.target.checked)}
+                            className="h-3.5 w-3.5 rounded accent-amber-400"
+                          />
+                          Без субтитров
+                        </label>
+                      </div>
+
+                      <button
+                        type="button"
+                        data-testid="overlay-add-btn"
+                        disabled={overlayBusy || !ovImageDataUrl}
+                        onClick={() => void handleAddManualOverlay()}
+                        className="inline-flex h-8.5 items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-45 cursor-pointer"
+                      >
+                        {overlayBusy ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Plus className="h-3.5 w-3.5" />
+                        )}
+                        Добавить
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Active overlays list */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                        Вставки в ролике ({activeOverlays.length})
+                      </span>
+                      {activeOverlays.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={isJobActive || isBgReelRunning}
+                          onClick={() => void handleRunStep("render", true)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400/15 border border-amber-400/35 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-400/25 cursor-pointer"
+                        >
+                          <Wand2 className="h-3 w-3" />
+                          Пересобрать
+                        </button>
+                      )}
+                    </div>
+
+                    {activeOverlays.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-[#263656] bg-[#0f172a] p-5 text-center text-xs text-slate-500">
+                        Скриншотов пока нет. Добавьте выше или вставьте прямо из «Советов ИИ».
+                      </div>
+                    ) : (
+                      activeOverlays.map((ov) => (
+                        <div
+                          key={ov.id}
+                          data-testid={`reel-overlay-item-${ov.id}`}
+                          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#263656] bg-[#0f172a] p-3"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <img
+                              src={`/api/reels/${encodeURIComponent(detail.slug)}/media/overlay?file=${encodeURIComponent(basename(ov.file))}&t=${mediaCacheBust}`}
+                              alt=""
+                              className="h-14 w-14 shrink-0 rounded-lg border border-white/[0.1] bg-black object-cover"
+                            />
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="truncate text-xs font-semibold text-white">
+                                {ov.label || basename(ov.file)}
+                              </div>
+                              <div className="truncate text-[11.5px] text-slate-400">
+                                {ov.at_phrase
+                                  ? `Фраза: «${ov.at_phrase}»`
+                                  : `С ${ov.start_sec ?? 0} сек`}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <select
+                              value={ov.mode ?? "card"}
+                              onChange={(e) =>
+                                void handleUpdateOverlay(ov.id, {
+                                  mode: e.target.value as ReelOverlayMode,
+                                })
+                              }
+                              className="h-7.5 rounded-lg border border-[#263656] bg-[#131e33] px-2 text-[11px] text-slate-200"
+                            >
+                              <option value="card">Карточка</option>
+                              <option value="fullscreen">Весь экран</option>
+                            </select>
+
+                            <select
+                              value={ov.duration ?? 4}
+                              onChange={(e) =>
+                                void handleUpdateOverlay(ov.id, {
+                                  duration: Number(e.target.value),
+                                })
+                              }
+                              className="h-7.5 rounded-lg border border-[#263656] bg-[#131e33] px-2 text-[11px] text-slate-200"
+                            >
+                              {[2, 2.5, 3, 4, 5, 6, 8].map((sec) => (
+                                <option key={sec} value={sec}>
+                                  {sec} сек
+                                </option>
+                              ))}
+                            </select>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteOverlay(ov.id)}
+                              className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-300 cursor-pointer"
+                              title="Удалить скриншот"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* TAB 1: REVISIONS & RE-RENDER */}
               {rightTab === "revise" && (
@@ -1782,10 +3023,10 @@ export function MontagePage({
                         htmlFor="hook-title-input"
                         className="text-xs font-semibold text-slate-200"
                       >
-                        Заголовок на экране (плашка-хук)
+                        Плашка сверху (необязательно)
                       </label>
                       <span className="text-[11px] text-slate-500">
-                        Перенос строки = 2 строки на плашке
+                        Оставь пустым для живого кадра без плашки
                       </span>
                     </div>
                     <div className="flex flex-col gap-2 sm:flex-row">
@@ -2134,8 +3375,21 @@ export function MontagePage({
                                   Вырезано · вернуть
                                 </span>
                               ) : (
-                                <span className="shrink-0 rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10.5px] font-medium text-slate-400 opacity-0 transition-opacity group-hover:opacity-100">
-                                  Вырезать
+                                <span className="shrink-0 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setOvAtPhrase(segText.split(/\s+/).slice(0, 5).join(" "));
+                                      setRightTab("overlays");
+                                    }}
+                                    className="rounded-md border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10.5px] font-medium text-amber-200 hover:bg-amber-400/20 cursor-pointer"
+                                  >
+                                    + Скрин
+                                  </button>
+                                  <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10.5px] font-medium text-slate-400">
+                                    Вырезать
+                                  </span>
                                 </span>
                               )}
                             </div>

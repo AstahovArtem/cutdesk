@@ -201,7 +201,7 @@ export function PlanPage({
     void api
       .getPlan("all")
       .then((res) => {
-        if (!cancelled) setAllProjectItems(res.items);
+        if (!cancelled) setAllProjectItems(res.items.filter((i) => i.inPlan !== false));
       })
       .catch(() => {});
     return () => {

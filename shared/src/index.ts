@@ -469,6 +469,7 @@ export interface ContentItem {
   links: ContentLink[];
   relatedItemId?: string | null;
   reelDir?: string | null; // relative to reelsDir or absolute path
+  inPlan?: boolean; // false = spontaneous reel ("Без плана"), hidden from Plan until promoted
   createdAt: string;
   updatedAt: string;
 }
@@ -502,6 +503,7 @@ export interface CreateContentItemInput {
   links?: ContentLink[];
   relatedItemId?: string | null;
   reelDir?: string | null;
+  inPlan?: boolean;
 }
 
 export interface UpdateContentItemInput {
@@ -532,6 +534,7 @@ export interface UpdateContentItemInput {
   links?: ContentLink[];
   relatedItemId?: string | null;
   reelDir?: string | null;
+  inPlan?: boolean;
 }
 
 export type AiProviderId = "antigravity-cli" | "codex-cli";
@@ -741,6 +744,8 @@ export interface AgentBackgroundJob {
     | "reel_script_pipeline"
     | "reel_script_refine"
     | "reel_script_hooks"
+    | "reel_analyze"
+    | "reel_auto_produce"
     | "article_pipeline"
     | "article_refine"
     | "article_titles"
@@ -752,6 +757,7 @@ export interface AgentBackgroundJob {
     | "strategy_review";
   itemId?: string | null;
   resultItemId?: string | null;
+  reelSlug?: string | null;
   sessionId?: string | null;
   label: string;
   status: "running" | "success" | "error" | "cancelled";
@@ -773,6 +779,52 @@ export interface AgentBackgroundJob {
 }
 
 // --- Reels Montage ---
+export type ReelOverlayMode = "card" | "fullscreen";
+
+export interface ReelOverlay {
+  id: string;
+  file: string; // relative path inside reel folder, e.g. "overlays/ov-1.png"
+  at_phrase?: string;
+  to_phrase?: string;
+  start_sec?: number;
+  duration?: number; // seconds, default 3.5
+  mode?: ReelOverlayMode;
+  label?: string;
+  hide_captions?: boolean;
+}
+
+export type ReelSuggestionKind = "cut" | "screenshot" | "framing" | "pacing" | "hook_tip";
+export type ReelSuggestionStatus = "open" | "applied" | "dismissed";
+
+export interface ReelEditorialSuggestion {
+  id: string;
+  kind: ReelSuggestionKind;
+  title: string;
+  reason: string;
+  phrase?: string | null;
+  screenshotIdea?: string | null;
+  overlayMode?: ReelOverlayMode | null;
+  durationSec?: number | null;
+  configPatch?: Record<string, unknown> | null;
+  status: ReelSuggestionStatus;
+  appliedOverlayId?: string | null;
+}
+
+export interface ReelAnalysis {
+  id: string;
+  reelDir: string;
+  itemId?: string | null;
+  summary: string;
+  suggestedTitle: string;
+  suggestedCaption: string;
+  hookAssessment: string;
+  visualNotes: string;
+  autoFixes: Record<string, string>;
+  suggestions: ReelEditorialSuggestion[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ReelConfig {
   language?: string;
   whisper_model?: string;
@@ -819,6 +871,7 @@ export interface ReelConfig {
     color?: string;
   };
   fixes?: Record<string, string>;
+  overlays?: ReelOverlay[];
   cta?: {
     file: string;
     at_phrase: string;
@@ -852,6 +905,7 @@ export interface ReelProjectSummary {
   itemId?: string | null;
   itemTitle?: string | null;
   itemStatus?: ContentStatus | null;
+  inPlan?: boolean;
   hookTitle?: string;
   sourceVideos: string[];
   activeSource?: string | null;
@@ -861,6 +915,7 @@ export interface ReelProjectSummary {
   outputVideo?: string | null;
   coverImage?: string | null;
   sheetImage?: string | null;
+  sourceSheetImage?: string | null;
   latestJob?: ReelJob | null;
   updatedAt: string;
 }
@@ -870,6 +925,7 @@ export interface ReelProjectDetail extends ReelProjectSummary {
   localConfig: ReelConfig;
   mergedConfig: ReelConfig;
   transcript: ReelTranscript | null;
+  analysis?: ReelAnalysis | null;
   jobs: ReelJob[];
   revisions: ReelRevision[];
 }

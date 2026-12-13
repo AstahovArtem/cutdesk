@@ -187,6 +187,21 @@ CREATE TABLE IF NOT EXISTS reel_revisions (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS reel_analyses (
+  id TEXT PRIMARY KEY,
+  reel_dir TEXT NOT NULL UNIQUE,
+  item_id TEXT,
+  summary TEXT NOT NULL DEFAULT '',
+  suggested_title TEXT NOT NULL DEFAULT '',
+  suggested_caption TEXT NOT NULL DEFAULT '',
+  hook_assessment TEXT NOT NULL DEFAULT '',
+  visual_notes TEXT NOT NULL DEFAULT '',
+  auto_fixes_json TEXT NOT NULL DEFAULT '{}',
+  suggestions_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS agent_runs (
   id TEXT PRIMARY KEY,
   provider TEXT NOT NULL,
@@ -318,6 +333,9 @@ export function initDatabase(dbPath?: string, workspaceRoot?: string): StudioDb 
   }
   if (!itemCols.has("funnel_stage")) {
     db.exec("ALTER TABLE content_items ADD COLUMN funnel_stage TEXT;");
+  }
+  if (!itemCols.has("in_plan")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN in_plan INTEGER NOT NULL DEFAULT 1;");
   }
 
   const topicCols = new Set(

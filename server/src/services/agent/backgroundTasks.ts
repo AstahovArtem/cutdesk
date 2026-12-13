@@ -56,6 +56,7 @@ export class BackgroundAgentManager {
     kind: AgentBackgroundJob["kind"];
     label: string;
     itemId?: string | null;
+    reelSlug?: string | null;
     sessionId?: string | null;
     stage?: string;
   }): InternalJob {
@@ -65,6 +66,7 @@ export class BackgroundAgentManager {
       kind: init.kind,
       itemId: init.itemId ?? null,
       resultItemId: null,
+      reelSlug: init.reelSlug ?? null,
       sessionId: init.sessionId ?? null,
       label: init.label,
       status: "running",
@@ -107,6 +109,7 @@ export class BackgroundAgentManager {
         | "partialText"
         | "resultText"
         | "resultItemId"
+        | "reelSlug"
         | "hookTitle"
         | "cheatSheet"
         | "shotNotes"

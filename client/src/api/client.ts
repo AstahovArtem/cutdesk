@@ -430,10 +430,17 @@ export const api = {
     ),
 
   // --- Anti-AI Linter ---
-  checkLinter: (text: string) =>
+  checkLinter: (
+    text: string,
+    opts?: { platform?: ArticlePlatform; title?: string },
+  ) =>
     request<LintResult>("/api/linter/check", {
       method: "POST",
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({
+        text,
+        ...(opts?.platform ? { platform: opts.platform } : {}),
+        ...(opts?.title ? { title: opts.title } : {}),
+      }),
     }),
 
   // --- Inbox & Voice ---

@@ -313,6 +313,7 @@ export function App() {
 
   const counts = useMemo<SidebarCounts>(() => {
     const activeItems = items.filter((i) => i.status !== "published");
+    const plannedActiveItems = activeItems.filter((i) => i.inPlan !== false);
     const tgCount = activeItems.filter((i) => i.type === "tg").length;
     const reelsCount = activeItems.filter((i) => i.type === "reel").length;
     const articlesCount = activeItems.filter((i) => i.type === "article").length;
@@ -322,7 +323,7 @@ export function App() {
     return {
       strategy: activeChains,
       inbox: inboxNewCount,
-      plan: activeItems.length,
+      plan: plannedActiveItems.length,
       tg: tgCount,
       reels: reelsCount,
       articles: articlesCount,
@@ -445,6 +446,15 @@ export function App() {
             ) {
               setActiveTab("articles");
             } else if (
+              job.kind === "reel_auto_produce" ||
+              job.kind === "reel_analyze"
+            ) {
+              if (job.reelSlug) {
+                setSelectedSlug(job.reelSlug);
+              }
+              setReelsStage("montage");
+              setActiveTab("reels");
+            } else if (
               job.kind === "reel_script_pipeline" ||
               job.kind === "reel_script_refine" ||
               job.kind === "reel_script_hooks"
@@ -525,7 +535,7 @@ export function App() {
                 project={activeProject}
                 projects={projects}
                 topics={topics}
-                items={items}
+                items={items.filter((i) => i.inPlan !== false)}
                 campaigns={campaigns}
                 lastSyncedAt={lastSyncedAt}
                 onRefreshPlan={refreshPlan}
@@ -565,6 +575,7 @@ export function App() {
 
             {activeTab === "reels" && (
               <ReelsPage
+                projectId={effectiveProjectId}
                 topics={topics}
                 items={items}
                 selectedItemId={selectedItemId}

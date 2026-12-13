@@ -457,6 +457,82 @@ describe("Cutdeck API Integration Tests", () => {
       assert.equal(res.data.errors, 0);
       assert.equal(res.data.verdict, "clean");
     });
+
+    it("catches Habr moderation violations (complaint title, Telegram self-promo, <cut />, missing code, spaced hyphen)", async () => {
+      const badHabrBody = [
+        "Меня снова отключили от сервиса, поэтому решил поделиться историей с коллегами.",
+        "",
+        "<cut />",
+        "",
+        "## Как всё было устроено",
+        "",
+        "Речь не про обычный чат, а про целый конвейер задач - всё развалилось за минуту. На бумаге идея выглядела здраво, но на практике всё сломалось. Во-первых, это долго. Во-вторых, неудобно.",
+        "",
+        "Итог по цифрам получился показательный. У такого подхода есть своя цена. Подробнее о том, как мои проекты уже приносят первые деньги, я регулярно пишу в своём Telegram-канале [@test_channel](https://t.me/test_channel).",
+        "",
+        "Интересно послушать коллег: а как у вас с этим дела? 🚀",
+      ].join("\n");
+
+      const res = await api<LintResult>("/api/linter/check", {
+        method: "POST",
+        body: JSON.stringify({
+          platform: "habr",
+          title: "Меня 5 раз забанил Claude: что делать",
+          text: badHabrBody,
+        }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.data.gatePassed, false);
+      const rules = new Set(res.data.findings.map((f) => f.rule));
+      assert.ok(rules.has("habr-complaint-title"), `Expected habr-complaint-title in ${[...rules]}`);
+      assert.ok(rules.has("habr-manual-cut"), `Expected habr-manual-cut in ${[...rules]}`);
+      assert.ok(rules.has("habr-tg-selfpromo"), `Expected habr-tg-selfpromo in ${[...rules]}`);
+      assert.ok(rules.has("habr-promo-links"), `Expected habr-promo-links in ${[...rules]}`);
+      assert.ok(rules.has("habr-emoji-or-scream"), `Expected habr-emoji-or-scream in ${[...rules]}`);
+      assert.ok(rules.has("habr-spaced-hyphen"), `Expected habr-spaced-hyphen in ${[...rules]}`);
+      assert.ok(rules.has("habr-llm-patterns"), `Expected habr-llm-patterns in ${[...rules]}`);
+    });
+
+    it("passes clean Habr technical article with code block, neutral title, and proper typography", async () => {
+      const cleanHabrBody = [
+        "При переносе агентного контура между клиентами основная проблема обычно скрывается не в промптах, а в привязке скриптов проверки к конкретной CLI-обвязке. Мы столкнулись с тем, что правила ревью и сценарии QA жили внутри конфигурации одного инструмента, поэтому при смене среды половину автоматизации пришлось собирать заново. Ниже разберу структуру репозитория, которая позволила отделить регламенты и скрипты от конкретного клиента и перенести рабочий цикл за два часа.",
+        "",
+        "## Как устроен независимый слой инструкций",
+        "",
+        "В основе схемы лежит каталог `agent-core/` прямо в корне репозитория рядом с исходным кодом. В нём хранятся текстовые описания ролей, чек-листы безопасности и ссылки на обычные команды сборки, которые одинаково запускаются разработчиком локально, в CI и любым агентным клиентом. Такой подход снимает привязку к формату конкретного инструмента и позволяет обновлять правила через обычный pull request с историей изменений в Git. За последние полгода мы меняли агентную обвязку дважды, и сам каталог регламентов при этом почти не переписывался.",
+        "",
+        "Для проверки базы данных на тестовом стенде мы вынесли отдельный скрипт с урезанной учётной записью только на чтение технических таблиц. Доступа к персональным данным пользователей у этой роли нет на уровне прав PostgreSQL, поэтому агент может свободно сверять состояние очередей и миграций без риска утечки. Ниже приведён минимальный шаблон запуска локальной проверки перед отправкой изменений на ревью.",
+        "",
+        "```bash",
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "psql \"$QA_READONLY_DSN\" -c \"SELECT status, count(*) FROM job_queue GROUP BY status;\"",
+        "pytest tests/integration -q",
+        "```",
+        "",
+        "## Ограничения и адаптация под второй клиент",
+        "",
+        "Полностью универсальной такую схему назвать нельзя, потому что слой оркестрации субагентов и перехвата команд у каждого инструмента свой. В нашем случае перенос базовых файлов занял около двух часов, а на доводку мелких сценариев ушло ещё 3–4 дня параллельно с обычными задачами спринта. Главное условие стабильности — прогонять одни и те же интеграционные проверки в обоих контурах, чтобы запасной инструмент не устаревал на полке. Если в команде 5–10 разработчиков и часть работает в альтернативном клиенте постоянно, расхождения в инструкциях всплывают сразу на этапе ревью.",
+        "",
+        "Второй важный момент касается прав доступа и изоляции окружения при запуске автоматических проверок интерфейса. Каждый прогон поднимает отдельный временный профиль браузера с тестовой учётной записью, после чего логи контейнеров собираются обычным bash-скриптом в локальную папку. Даже если полностью отключить ИИ-клиенты, весь этот набор команд продолжает работать вручную через `Makefile`, поэтому процесс сборки и релиза остаётся воспроизводимым в любых условиях.",
+      ].join("\n");
+
+      const res = await api<LintResult>("/api/linter/check", {
+        method: "POST",
+        body: JSON.stringify({
+          platform: "habr",
+          title: "Как отделить агентные скиллы от одного LLM-клиента: структура репозитория и скрипты QA",
+          text: cleanHabrBody,
+        }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal(
+        res.data.errors,
+        0,
+        `Expected 0 errors for clean Habr article, got findings: ${JSON.stringify(res.data.findings)}`,
+      );
+      assert.equal(res.data.gatePassed, true);
+    });
   });
 
   describe("Inbox full lifecycle", () => {
@@ -1120,8 +1196,10 @@ describe("Cutdeck API Integration Tests", () => {
       assert.equal(capRes.status, 200);
       assert.equal(capRes.data.caption, "Схема маскирования ПДн до отправки в LLM");
 
-      // Run background article pipeline
-      (mockState as { nextStreamText?: string }).nextStreamText = `Мы столкнулись с тем, что сотрудники копируют договоры в нейронки.\n\n<cut />\n\n## Архитектура\n\n![Схема маскирования](asset:${asset.fileName})\n\nРешение работает стабильно.`;
+      // Run background article pipeline (valid Habr article without <cut />, with code block & screenshot)
+      const filler =
+        "Мы внедрили прокси-слой перед внешними языковыми моделями, чтобы все реквизиты, фамилии, телефоны и номера счетов заменялись детерминированными токенами до выхода запроса из корпоративного контура. Обратная подстановка выполняется уже на ответе модели внутри внутренней сети компании, поэтому чувствительные данные клиентов не покидают периметр и не попадают в сторонние логи. В статье ниже разобраны правила детекции, порядок прогона регулярных выражений, кэширование словаря замен на время сессии и типовые ложные срабатывания на нестандартных договорах. После двух недель обкатки на реальных документах мы сократили число пропусков до минимума и оставили возможность быстро расширять словарь масок через обычную конфигурацию в репозитории. ";
+      (mockState as { nextStreamText?: string }).nextStreamText = `${filler.repeat(4)}\n\n## Архитектура\n\n${filler}\n\n![Схема маскирования](asset:${asset.fileName})\n\n\`\`\`python\ndef mask_phone(text: str) -> str:\n    return PHONE_RE.sub("[PHONE]", text)\n\`\`\`\n\n${filler}`;
       const pipeRes = await api<{ job: { id: string } }>("/api/agent/article-pipeline", {
         method: "POST",
         body: JSON.stringify({
@@ -1643,6 +1721,242 @@ describe("Cutdeck API Integration Tests", () => {
         method: "DELETE",
       });
       assert.equal(delProj.status, 200);
+    });
+  });
+
+  describe("13. Spontaneous Quick Reels, AI Editor Review & Screenshot Overlays", () => {
+    it("imports a spontaneous video (inPlan=false), runs AI review with frames, applies cuts & screenshot overlays, and promotes to Plan", async () => {
+      const prevSettings = (await api<StudioSettings>("/api/settings")).data;
+      const spontTmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cutdeck-spont-test-"));
+      const tempReelsDir = path.join(spontTmpRoot, "reels");
+      const tempDlDir = path.join(spontTmpRoot, "downloads");
+      fs.mkdirSync(tempReelsDir, { recursive: true });
+      fs.mkdirSync(tempDlDir, { recursive: true });
+
+      await api("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({ reelsDir: tempReelsDir, downloadsDir: tempDlDir }),
+      });
+
+      try {
+      const uniqueSlug = `2026-12-13-spont-${Date.now()}`;
+      const dummyVideoPath = path.join(tempDlDir, "IMG_7788.mov");
+      fs.writeFileSync(dummyVideoPath, Buffer.alloc(4096, 0x22));
+
+      // 1. Import spontaneous video (no planned itemId)
+      const importRes = await api<ReelProjectDetail>("/api/reels/intake/import", {
+        method: "POST",
+        body: JSON.stringify({
+          filePath: dummyVideoPath,
+          slug: uniqueSlug,
+          copyMode: "copy",
+          spontaneous: true,
+        }),
+      });
+      assert.equal(importRes.status, 201);
+      assert.equal(importRes.data.slug, uniqueSlug);
+      assert.ok(importRes.data.itemId, "spontaneous import must create a linked reel card");
+      assert.equal(importRes.data.inPlan, false);
+      const itemId = importRes.data.itemId!;
+
+      // Verify item is in DB with inPlan: false and empty hookTitle
+      const itemRes = await api<ContentItem>(`/api/plan/items/${itemId}`);
+      assert.equal(itemRes.status, 200);
+      assert.equal(itemRes.data.inPlan, false);
+      assert.equal(itemRes.data.hookTitle, "");
+
+      // Seed transcript.json + source_sheet.jpg in .work/IMG_7788/ so analyze sees both text & frames
+      const workStemDir = path.join(importRes.data.dirPath, ".work", "IMG_7788");
+      fs.mkdirSync(workStemDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(workStemDir, "transcript.json"),
+        JSON.stringify({
+          text: "Ну вот короче я сегодня поднял локального агента на гитхаб и он сам починил билд",
+          segments: [
+            {
+              id: 0,
+              start: 0.0,
+              end: 1.5,
+              text: "Ну вот короче",
+              words: [
+                { word: "Ну", start: 0.0, end: 0.4 },
+                { word: "вот", start: 0.4, end: 0.8 },
+                { word: "короче", start: 0.8, end: 1.5 },
+              ],
+            },
+            {
+              id: 1,
+              start: 1.6,
+              end: 5.5,
+              text: "я сегодня поднял локального агента на гитхаб и он сам починил билд",
+              words: [
+                { word: "я", start: 1.6, end: 1.8 },
+                { word: "сегодня", start: 1.8, end: 2.3 },
+                { word: "поднял", start: 2.3, end: 2.8 },
+                { word: "локального", start: 2.8, end: 3.4 },
+                { word: "агента", start: 3.4, end: 3.9 },
+                { word: "на", start: 3.9, end: 4.1 },
+                { word: "гитхаб", start: 4.1, end: 4.6 },
+              ],
+            },
+          ],
+        }),
+      );
+      fs.writeFileSync(
+        path.join(workStemDir, "source_sheet.jpg"),
+        Buffer.from(ONE_PX_PNG_DATA_URL.split(",")[1]!, "base64"),
+      );
+
+      // 2. Run AI Editor Analysis
+      mockState.nextRunTextResponse = JSON.stringify({
+        summary: "Живая история о том, как локальный ИИ-агент сам починил билд.",
+        suggestedTitle: "Агент сам починил билд",
+        suggestedCaption: "Поднял локального агента — он сам разобрался с ошибкой сборки.",
+        hookAssessment: "Живой старт, но первые полторы секунды «ну вот короче» лучше отрезать.",
+        visualNotes: "Свет ровный, лицо чуть высоковато — лучше опустить центр зума.",
+        autoFixes: { гитхаб: "GitHub" },
+        suggestions: [
+          {
+            id: "sug-cut-1",
+            kind: "cut",
+            title: "Убрать разгон в начале",
+            reason: "Фраза-паразит затягивает вход в ролик.",
+            phrase: "Ну вот короче",
+          },
+          {
+            id: "sug-screen-1",
+            kind: "screenshot",
+            title: "Показать лог агента",
+            reason: "Скрин терминала усилит доверие к результату.",
+            phrase: "поднял локального агента",
+            screenshotIdea: "Скрин терминала с успешным билдом",
+            overlayMode: "card",
+            durationSec: 4,
+          },
+          {
+            id: "sug-frame-1",
+            kind: "framing",
+            title: "Поправить зум на лицо",
+            reason: "Макушка близко к верхнему краю.",
+            configPatch: { zoom: { face_y: 840 } },
+          },
+        ],
+      });
+
+      const analyzeRes = await api<{
+        analysis: {
+          summary: string;
+          suggestedTitle: string;
+          hookAssessment: string;
+          visualNotes: string;
+          autoFixes: Record<string, string>;
+          suggestions: Array<{ id: string; kind: string; status: string }>;
+        };
+        detail: ReelProjectDetail;
+      }>(`/api/reels/${uniqueSlug}/analyze`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      assert.equal(analyzeRes.status, 200);
+      assert.equal(analyzeRes.data.analysis.suggestedTitle, "Агент сам починил билд");
+      assert.equal(analyzeRes.data.analysis.suggestions.length, 3);
+      assert.equal(analyzeRes.data.detail.localConfig.fixes?.["гитхаб"], "GitHub");
+      // Verify source_sheet.jpg was attached to AI agent call
+      assert.ok(
+        mockState.lastRunTextAttachments?.some((a) => a.name === "source_sheet.jpg"),
+        "source_sheet.jpg should be attached for visual analysis",
+      );
+
+      // Verify placeholder title & caption updated, while hookTitle remains untouched ("")
+      const afterItem = await api<ContentItem>(`/api/plan/items/${itemId}`);
+      assert.equal(afterItem.data.title, "Агент сам починил билд");
+      assert.equal(afterItem.data.hookTitle, "");
+      assert.ok(afterItem.data.caption?.includes("локального агента"));
+
+      // 3. Apply cut suggestion + framing suggestion
+      const applyCut = await api<{ detail: ReelProjectDetail }>(
+        `/api/reels/${uniqueSlug}/suggestions/sug-cut-1`,
+        { method: "PATCH", body: JSON.stringify({ action: "apply" }) },
+      );
+      assert.equal(applyCut.status, 200);
+      assert.ok(applyCut.data.detail.localConfig.cut?.drop?.includes("Ну вот короче"));
+
+      const applyFrame = await api<{ detail: ReelProjectDetail }>(
+        `/api/reels/${uniqueSlug}/suggestions/sug-frame-1`,
+        { method: "PATCH", body: JSON.stringify({ action: "apply" }) },
+      );
+      assert.equal(applyFrame.status, 200);
+      assert.equal(applyFrame.data.detail.localConfig.zoom?.face_y, 840);
+
+      // 4. Attach screenshot overlay linked to suggestion sug-screen-1
+      const addOv = await api<{
+        overlay: { id: string; file: string; mode: string };
+        detail: ReelProjectDetail;
+      }>(`/api/reels/${uniqueSlug}/overlays`, {
+        method: "POST",
+        body: JSON.stringify({
+          imageDataUrl: ONE_PX_PNG_DATA_URL,
+          atPhrase: "поднял локального агента",
+          duration: 4,
+          mode: "card",
+          label: "Лог агента",
+          suggestionId: "sug-screen-1",
+        }),
+      });
+      assert.equal(addOv.status, 201);
+      const ovId = addOv.data.overlay.id;
+      assert.equal(addOv.data.detail.localConfig.overlays?.length, 1);
+      const screenSug = addOv.data.detail.analysis?.suggestions.find(
+        (s) => s.id === "sug-screen-1",
+      );
+      assert.equal(screenSug?.status, "applied");
+      assert.equal(screenSug?.appliedOverlayId, ovId);
+
+      // Verify overlay media endpoint serves the image
+      const ovMediaRes = await fetch(
+        `${baseUrl}/api/reels/${uniqueSlug}/media/overlay?file=${encodeURIComponent(path.basename(addOv.data.overlay.file))}`,
+      );
+      assert.equal(ovMediaRes.status, 200);
+      assert.equal(ovMediaRes.headers.get("content-type"), "image/png");
+
+      // Update overlay mode to fullscreen
+      const patchOv = await api<{ overlay: { mode: string; duration: number } }>(
+        `/api/reels/${uniqueSlug}/overlays/${ovId}`,
+        { method: "PATCH", body: JSON.stringify({ mode: "fullscreen", duration: 5 }) },
+      );
+      assert.equal(patchOv.status, 200);
+      assert.equal(patchOv.data.overlay.mode, "fullscreen");
+      assert.equal(patchOv.data.overlay.duration, 5);
+
+      // Delete overlay -> reopens suggestion
+      const delOv = await api<ReelProjectDetail>(
+        `/api/reels/${uniqueSlug}/overlays/${ovId}`,
+        { method: "DELETE" },
+      );
+      assert.equal(delOv.status, 200);
+      assert.equal(delOv.data.localConfig.overlays?.length, 0);
+      const reopenedSug = delOv.data.analysis?.suggestions.find(
+        (s) => s.id === "sug-screen-1",
+      );
+      assert.equal(reopenedSug?.status, "open");
+
+      // 5. Promote spontaneous reel to Plan
+      const promoteRes = await api<ContentItem>(`/api/plan/items/${itemId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ inPlan: true }),
+      });
+      assert.equal(promoteRes.status, 200);
+      assert.equal(promoteRes.data.inPlan, true);
+      } finally {
+        await api("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            reelsDir: prevSettings.reelsDir,
+            downloadsDir: prevSettings.downloadsDir,
+          }),
+        });
+        fs.rmSync(spontTmpRoot, { recursive: true, force: true });
+      }
     });
   });
 });

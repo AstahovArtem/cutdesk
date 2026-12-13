@@ -433,6 +433,7 @@ export function exportDbToPlanJs(
               body, notes, hook_title, cheat_sheet, links_json,
               related_item_id, reel_dir, updated_at
        FROM content_items
+       WHERE COALESCE(in_plan, 1) = 1
        ORDER BY created_at ASC, id ASC`,
     )
     .all() as unknown as ExportItemRow[];

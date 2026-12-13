@@ -94,6 +94,7 @@ interface ContentItemRow {
   links_json: string;
   related_item_id: string | null;
   reel_dir: string | null;
+  in_plan?: number;
   created_at: string;
   updated_at: string;
 }
@@ -196,6 +197,7 @@ function rowToItem(row: ContentItemRow): ContentItem {
     links: parseLinks(row.links_json),
     relatedItemId: row.related_item_id ?? null,
     reelDir: row.reel_dir ?? null,
+    inPlan: row.in_plan !== 0,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -258,7 +260,7 @@ export class PlanService {
             `SELECT id, project_id, topic_id, campaign_id, campaign_order, campaign_role, funnel_stage,
                     type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json, date,
                     body, notes, hook_title, cheat_sheet, shot_notes, caption, links_json,
-                    related_item_id, reel_dir, created_at, updated_at
+                    related_item_id, reel_dir, in_plan, created_at, updated_at
              FROM content_items
              WHERE project_id = ?
              ORDER BY updated_at DESC, id ASC`,
@@ -269,7 +271,7 @@ export class PlanService {
             `SELECT id, project_id, topic_id, campaign_id, campaign_order, campaign_role, funnel_stage,
                     type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json, date,
                     body, notes, hook_title, cheat_sheet, shot_notes, caption, links_json,
-                    related_item_id, reel_dir, created_at, updated_at
+                    related_item_id, reel_dir, in_plan, created_at, updated_at
              FROM content_items
              ORDER BY updated_at DESC, id ASC`,
           )
@@ -288,7 +290,7 @@ export class PlanService {
         `SELECT id, project_id, topic_id, campaign_id, campaign_order, campaign_role, funnel_stage,
                 type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json, date,
                 body, notes, hook_title, cheat_sheet, shot_notes, caption, links_json,
-                related_item_id, reel_dir, created_at, updated_at
+                related_item_id, reel_dir, in_plan, created_at, updated_at
          FROM content_items WHERE id = ?`,
       )
       .get(id) as ContentItemRow | undefined;
@@ -398,14 +400,16 @@ export class PlanService {
         ? input.campaignRole
         : null;
 
+    const inPlanInt = input.inPlan === false ? 0 : 1;
+
     this.studioDb.db
       .prepare(
         `INSERT INTO content_items (
            id, project_id, topic_id, campaign_id, campaign_order, campaign_role, funnel_stage,
            type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json, date,
            body, notes, hook_title, cheat_sheet, shot_notes, caption, links_json,
-           related_item_id, reel_dir, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           related_item_id, reel_dir, in_plan, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -436,6 +440,7 @@ export class PlanService {
         JSON.stringify(links),
         input.relatedItemId ? input.relatedItemId.trim() : null,
         input.reelDir ? input.reelDir.trim() : null,
+        inPlanInt,
         now,
         now,
       );
@@ -646,6 +651,11 @@ export class PlanService {
     if (input.relatedItemId !== undefined) {
       sets.push("related_item_id = ?");
       params.push(input.relatedItemId ? input.relatedItemId.trim() : null);
+    }
+
+    if (input.inPlan !== undefined) {
+      sets.push("in_plan = ?");
+      params.push(input.inPlan ? 1 : 0);
     }
 
     if (input.reelDir !== undefined) {

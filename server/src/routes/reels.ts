@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import multer from "multer";
-import type { ReelConfig } from "@studio/shared";
+import type { ReelConfig, ReelOverlayMode } from "@studio/shared";
 import {
   ReelService,
   type ReelJobStreamEvent,
@@ -14,7 +14,9 @@ const VALID_MEDIA_KINDS = new Set([
   "source",
   "cover",
   "sheet",
+  "source_sheet",
   "revision",
+  "overlay",
 ]);
 
 function createVideoUploadMiddleware() {
@@ -101,6 +103,10 @@ export function createReelsRouter(reelService: ReelService): Router {
           itemId?: unknown;
           slug?: unknown;
           copyMode?: unknown;
+          spontaneous?: unknown;
+          projectId?: unknown;
+          title?: unknown;
+          autoProduce?: unknown;
         };
 
         if (typeof body.filePath !== "string" || !body.filePath.trim()) {
@@ -124,7 +130,22 @@ export function createReelsRouter(reelService: ReelService): Router {
               ? body.slug.trim()
               : undefined,
           copyMode,
+          spontaneous: Boolean(body.spontaneous),
+          projectId:
+            typeof body.projectId === "string" && body.projectId.trim()
+              ? body.projectId.trim()
+              : undefined,
+          title:
+            typeof body.title === "string" && body.title.trim()
+              ? body.title.trim()
+              : undefined,
         });
+
+        if (body.autoProduce) {
+          const started = reelService.startAutoProduce(detail.slug);
+          res.status(201).json({ ...started.detail, backgroundJob: started.backgroundJob });
+          return;
+        }
         res.status(201).json(detail);
       } catch (err) {
         next(err);
@@ -146,7 +167,23 @@ export function createReelsRouter(reelService: ReelService): Router {
       }
 
       try {
-        const body = (req.body ?? {}) as { itemId?: unknown; slug?: unknown };
+        const body = (req.body ?? {}) as {
+          itemId?: unknown;
+          slug?: unknown;
+          spontaneous?: unknown;
+          projectId?: unknown;
+          title?: unknown;
+          autoProduce?: unknown;
+        };
+        const spontaneous =
+          body.spontaneous === true ||
+          body.spontaneous === "true" ||
+          body.spontaneous === "1";
+        const autoProduce =
+          body.autoProduce === true ||
+          body.autoProduce === "true" ||
+          body.autoProduce === "1";
+
         const detail = reelService.importUploadedVideo(
           file.path,
           file.originalname,
@@ -159,8 +196,23 @@ export function createReelsRouter(reelService: ReelService): Router {
               typeof body.slug === "string" && body.slug.trim()
                 ? body.slug.trim()
                 : undefined,
+            spontaneous,
+            projectId:
+              typeof body.projectId === "string" && body.projectId.trim()
+                ? body.projectId.trim()
+                : undefined,
+            title:
+              typeof body.title === "string" && body.title.trim()
+                ? body.title.trim()
+                : undefined,
           }
         );
+
+        if (autoProduce) {
+          const started = reelService.startAutoProduce(detail.slug);
+          res.status(201).json({ ...started.detail, backgroundJob: started.backgroundJob });
+          return;
+        }
         res.status(201).json(detail);
       } catch (err) {
         // Clean up temp upload on failure
@@ -389,6 +441,177 @@ export function createReelsRouter(reelService: ReelService): Router {
     }
   );
 
+  // AI Editor analysis of transcript + video frames
+  router.post(
+    "/:slug/analyze",
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const slug = String(req.params.slug ?? "");
+        const body = (req.body ?? {}) as { background?: unknown };
+        if (body.background) {
+          const started = reelService.startAnalyzeBackground(slug);
+          res.status(202).json(started);
+          return;
+        }
+        const result = await reelService.analyzeProject(slug);
+        res.json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Full background auto-produce: transcribe + source frames -> AI Editor review -> render (without forced hook)
+  router.post(
+    "/:slug/auto-produce",
+    (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const slug = String(req.params.slug ?? "");
+        const body = (req.body ?? {}) as { skipRender?: unknown };
+        const started = reelService.startAutoProduce(slug, {
+          skipRender: Boolean(body.skipRender),
+        });
+        res.status(202).json(started);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Apply / dismiss / reopen an editorial suggestion
+  router.patch(
+    "/:slug/suggestions/:suggestionId",
+    (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const slug = String(req.params.slug ?? "");
+        const suggestionId = String(req.params.suggestionId ?? "");
+        const body = (req.body ?? {}) as { action?: unknown };
+        const action =
+          body.action === "apply" ||
+          body.action === "dismiss" ||
+          body.action === "reopen"
+            ? body.action
+            : null;
+        if (!action) {
+          res
+            .status(400)
+            .json({ error: "Поле action должно быть apply, dismiss или reopen" });
+          return;
+        }
+        const result = reelService.updateSuggestion(slug, suggestionId, action);
+        res.json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Add screenshot / image overlay to reel
+  router.post(
+    "/:slug/overlays",
+    (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const slug = String(req.params.slug ?? "");
+        const body = (req.body ?? {}) as {
+          imageDataUrl?: unknown;
+          atPhrase?: unknown;
+          toPhrase?: unknown;
+          startSec?: unknown;
+          duration?: unknown;
+          mode?: unknown;
+          label?: unknown;
+          hideCaptions?: unknown;
+          suggestionId?: unknown;
+        };
+        const mode: ReelOverlayMode =
+          body.mode === "fullscreen" ? "fullscreen" : "card";
+        const result = reelService.addOverlay(slug, {
+          imageDataUrl:
+            typeof body.imageDataUrl === "string" ? body.imageDataUrl : undefined,
+          atPhrase:
+            typeof body.atPhrase === "string" ? body.atPhrase : undefined,
+          toPhrase:
+            typeof body.toPhrase === "string" ? body.toPhrase : undefined,
+          startSec:
+            typeof body.startSec === "number" ? body.startSec : undefined,
+          duration:
+            typeof body.duration === "number" ? body.duration : undefined,
+          mode,
+          label: typeof body.label === "string" ? body.label : undefined,
+          hideCaptions: Boolean(body.hideCaptions),
+          suggestionId:
+            typeof body.suggestionId === "string" && body.suggestionId.trim()
+              ? body.suggestionId.trim()
+              : undefined,
+        });
+        res.status(201).json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Update overlay timing / mode
+  router.patch(
+    "/:slug/overlays/:overlayId",
+    (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const slug = String(req.params.slug ?? "");
+        const overlayId = String(req.params.overlayId ?? "");
+        const body = (req.body ?? {}) as {
+          atPhrase?: unknown;
+          toPhrase?: unknown;
+          startSec?: unknown;
+          duration?: unknown;
+          mode?: unknown;
+          label?: unknown;
+          hideCaptions?: unknown;
+        };
+        const result = reelService.updateOverlay(slug, overlayId, {
+          atPhrase:
+            typeof body.atPhrase === "string" ? body.atPhrase : undefined,
+          toPhrase:
+            typeof body.toPhrase === "string" ? body.toPhrase : undefined,
+          startSec:
+            body.startSec === null
+              ? null
+              : typeof body.startSec === "number"
+                ? body.startSec
+                : undefined,
+          duration:
+            typeof body.duration === "number" ? body.duration : undefined,
+          mode:
+            body.mode === "card" || body.mode === "fullscreen"
+              ? body.mode
+              : undefined,
+          label: typeof body.label === "string" ? body.label : undefined,
+          hideCaptions:
+            typeof body.hideCaptions === "boolean"
+              ? body.hideCaptions
+              : undefined,
+        });
+        res.json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Delete overlay
+  router.delete(
+    "/:slug/overlays/:overlayId",
+    (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const slug = String(req.params.slug ?? "");
+        const overlayId = String(req.params.overlayId ?? "");
+        const detail = reelService.deleteOverlay(slug, overlayId);
+        res.json(detail);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
   // Stream video (HTTP 206 Range) or image media
   router.get(
     "/:slug/media/:kind",
@@ -408,7 +631,14 @@ export function createReelsRouter(reelService: ReelService): Router {
 
         const media = reelService.resolveMediaFile(
           slug,
-          kind as "output" | "source" | "cover" | "sheet" | "revision",
+          kind as
+            | "output"
+            | "source"
+            | "cover"
+            | "sheet"
+            | "source_sheet"
+            | "revision"
+            | "overlay",
           fileParam
         );
 

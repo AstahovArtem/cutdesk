@@ -112,7 +112,7 @@ const ARTICLE_QUICK_ACTIONS: QuickAction[] = [
     id: "art-mod",
     label: "Проверка модерации",
     prompt:
-      "Проверь статью глазами модератора площадки: нет ли прямой рекламы, рисков пессимизации или нарушений правил?",
+      "Проверь статью глазами строгого модератора площадки (для Habr — Песочница и правила ред. 08.07.2026: §1 самопиар/Telegram-ссылки, §2 жалобы на сервисы в заголовке и тексте, §3 типографика/абзацы 3-5 предложений/списки < 50%/спойлеры для длинного кода/без <cut />, §4 признаки ИИ/GigaCheck и наличие реальных технических артефактов; для VC.ru — политика коммерческих аккаунтов). Выдай конкретный список рисков и как их убрать.",
     action: "chat",
   },
   {
@@ -159,11 +159,15 @@ function extractClarifications(text: string): string[] {
 }
 
 function prepareMarkdownForHabr(body: string): string {
-  return body.replace(
-    /!\[([^\]]*)\]\(asset:([^)]+)\)/g,
-    (_m, alt: string, fileName: string) =>
-      `![${alt || fileName}](${fileName}) <!-- Вставить скриншот: ${fileName} -->`,
-  );
+  return body
+    .replace(/\n*<cut\s*\/?>\n*/gi, "\n\n")
+    .replace(
+      /!\[([^\]]*)\]\(asset:([^)]+)\)/g,
+      (_m, alt: string, fileName: string) =>
+        `![${alt || fileName}](${fileName}) <!-- Вставить скриншот: ${fileName} -->`,
+    )
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 function escapeHtml(text: string): string {
@@ -1157,7 +1161,7 @@ export function ArticlesPage({
     }
   }, [backgroundJobs, activeItem, loadAssets, loadVersions, onRefreshPlan, showNotice]);
 
-  // Live lint (debounced)
+  // Live lint (debounced) — includes deterministic Habr compliance rules when platform === "habr"
   useEffect(() => {
     const trimmed = body.trim();
     if (!trimmed) {
@@ -1167,7 +1171,7 @@ export function ArticlesPage({
     const timer = window.setTimeout(async () => {
       setLintLoading(true);
       try {
-        const res = await api.checkLinter(trimmed);
+        const res = await api.checkLinter(trimmed, { platform, title });
         setLintResult(res);
       } catch {
         // ignore transient errors
@@ -1176,7 +1180,7 @@ export function ArticlesPage({
       }
     }, 800);
     return () => window.clearTimeout(timer);
-  }, [body]);
+  }, [body, platform, title]);
 
   const handleSave = useCallback(async () => {
     if (!activeItem) return;
@@ -2591,12 +2595,16 @@ export function ArticlesPage({
                 {platform === "habr" && (
                   <button
                     type="button"
-                    onClick={() => insertIntoBody("\n\n<cut />\n\n")}
+                    onClick={() =>
+                      insertIntoBody(
+                        '\n\n<spoiler title="Код или конфиг">\n```bash\n\n```\n</spoiler>\n\n',
+                      )
+                    }
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-teal-300 hover:bg-teal-500/15 cursor-pointer"
-                    title="Вставить кат для Habr"
+                    title="Скрыть длинный код или лог в спойлер"
                   >
                     <Scissors className="h-3 w-3" />
-                    cut
+                    Спойлер
                   </button>
                 )}
 

@@ -4,21 +4,31 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import type {
+  AgentBackgroundJob,
   ChatAttachment,
   ContentItem,
   ContentStatus,
   IntakeScanCandidate,
+  ReelAnalysis,
   ReelConfig,
+  ReelEditorialSuggestion,
   ReelJob,
+  ReelOverlay,
+  ReelOverlayMode,
   ReelProjectDetail,
   ReelProjectSummary,
   ReelRevision,
+  ReelSuggestionKind,
+  ReelSuggestionStatus,
   ReelTranscript,
 } from "@studio/shared";
+import { DEFAULT_PROJECT_ID } from "@studio/shared";
 import type { StudioDb } from "../db/database.js";
 import type { PlanService } from "./planService.js";
 import type { SettingsService } from "./settingsService.js";
-import { buildReelRevisionPrompt } from "./agent/prompts.js";
+import type { MemoryService } from "./memoryService.js";
+import type { BackgroundAgentManager } from "./agent/backgroundTasks.js";
+import { buildReelAnalyzePrompt, buildReelRevisionPrompt } from "./agent/prompts.js";
 import type { AgentRegistry } from "./agent/provider.js";
 
 const VIDEO_EXTS = new Set([".mov", ".mp4", ".m4v"]);
@@ -38,6 +48,33 @@ export interface ImportSourceVideoInput {
   itemId?: string;
   slug?: string;
   copyMode?: "move" | "copy";
+  spontaneous?: boolean;
+  projectId?: string;
+  title?: string;
+}
+
+export interface AddOverlayInput {
+  imageDataUrl?: string;
+  tempFilePath?: string;
+  originalName?: string;
+  atPhrase?: string;
+  toPhrase?: string;
+  startSec?: number;
+  duration?: number;
+  mode?: ReelOverlayMode;
+  label?: string;
+  hideCaptions?: boolean;
+  suggestionId?: string;
+}
+
+export interface UpdateOverlayInput {
+  atPhrase?: string;
+  toPhrase?: string;
+  startSec?: number | null;
+  duration?: number;
+  mode?: ReelOverlayMode;
+  label?: string;
+  hideCaptions?: boolean;
 }
 
 export interface StartJobInput {
@@ -93,6 +130,21 @@ interface ReelRevisionRow {
   created_at: string;
 }
 
+interface ReelAnalysisRow {
+  id: string;
+  reel_dir: string;
+  item_id: string | null;
+  summary: string;
+  suggested_title: string;
+  suggested_caption: string;
+  hook_assessment: string;
+  visual_notes: string;
+  auto_fixes_json: string;
+  suggestions_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
 interface ContentItemLiteRow {
   id: string;
   type: string;
@@ -101,6 +153,7 @@ interface ContentItemLiteRow {
   hook_title: string;
   date: string | null;
   reel_dir: string | null;
+  in_plan?: number;
 }
 
 export class ReelServiceError extends Error {
@@ -326,6 +379,129 @@ function extractJsonObject(raw: string): Record<string, unknown> {
   throw new Error("Не удалось извлечь JSON-патч из ответа агента");
 }
 
+function parseAnalysisRow(row: ReelAnalysisRow): ReelAnalysis {
+  let autoFixes: Record<string, string> = {};
+  try {
+    const parsed = JSON.parse(row.auto_fixes_json || "{}");
+    if (isPlainObject(parsed)) {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "string" && k.trim()) autoFixes[k] = v;
+      }
+    }
+  } catch {
+    autoFixes = {};
+  }
+
+  let suggestions: ReelEditorialSuggestion[] = [];
+  try {
+    const parsed = JSON.parse(row.suggestions_json || "[]");
+    if (Array.isArray(parsed)) {
+      suggestions = parsed as ReelEditorialSuggestion[];
+    }
+  } catch {
+    suggestions = [];
+  }
+
+  return {
+    id: row.id,
+    reelDir: row.reel_dir,
+    itemId: row.item_id,
+    summary: row.summary || "",
+    suggestedTitle: row.suggested_title || "",
+    suggestedCaption: row.suggested_caption || "",
+    hookAssessment: row.hook_assessment || "",
+    visualNotes: row.visual_notes || "",
+    autoFixes,
+    suggestions,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+const VALID_SUGGESTION_KINDS = new Set<ReelSuggestionKind>([
+  "cut",
+  "screenshot",
+  "framing",
+  "pacing",
+  "hook_tip",
+]);
+
+function normalizeSuggestions(raw: unknown): ReelEditorialSuggestion[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ReelEditorialSuggestion[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!isPlainObject(item)) continue;
+    const rawKind = typeof item.kind === "string" ? item.kind.trim() : "";
+    const kind: ReelSuggestionKind = VALID_SUGGESTION_KINDS.has(rawKind as ReelSuggestionKind)
+      ? (rawKind as ReelSuggestionKind)
+      : "hook_tip";
+    const title = typeof item.title === "string" ? item.title.trim() : "";
+    const reason = typeof item.reason === "string" ? item.reason.trim() : "";
+    if (!title && !reason) continue;
+
+    const phrase =
+      typeof item.phrase === "string" && item.phrase.trim() ? item.phrase.trim() : null;
+    const screenshotIdea =
+      typeof item.screenshotIdea === "string" && item.screenshotIdea.trim()
+        ? item.screenshotIdea.trim()
+        : null;
+    const overlayMode: ReelOverlayMode | null =
+      item.overlayMode === "fullscreen"
+        ? "fullscreen"
+        : item.overlayMode === "card" || kind === "screenshot"
+          ? "card"
+          : null;
+    const rawDur =
+      typeof item.durationSec === "number" && Number.isFinite(item.durationSec)
+        ? Math.max(1, Math.min(15, item.durationSec))
+        : kind === "screenshot"
+          ? 4
+          : null;
+    const configPatch = isPlainObject(item.configPatch) ? item.configPatch : null;
+
+    out.push({
+      id:
+        typeof item.id === "string" && item.id.trim()
+          ? item.id.trim()
+          : `sug-${i + 1}-${crypto.randomBytes(2).toString("hex")}`,
+      kind,
+      title: title || (kind === "cut" ? "Подрезать фрагмент" : kind === "screenshot" ? "Вставить скриншот" : "Совет редактора"),
+      reason,
+      phrase,
+      screenshotIdea,
+      overlayMode,
+      durationSec: rawDur,
+      configPatch,
+      status: "open",
+      appliedOverlayId: null,
+    });
+  }
+  return out;
+}
+
+function isPlaceholderTitle(title: string, slug: string, sourceFileName?: string | null): boolean {
+  const t = title.trim().toLowerCase();
+  if (!t) return true;
+  if (
+    t === "новый рилс" ||
+    t.startsWith("быстрый рилс") ||
+    t.startsWith("спонтанный рилс") ||
+    /^img[\s_-]*\d+$/i.test(t) ||
+    /^mov[\s_-]*\d+$/i.test(t) ||
+    /^vid[\s_-]*\d+$/i.test(t) ||
+    /^\d{4}-\d{2}-\d{2}-/.test(t)
+  ) {
+    return true;
+  }
+  if (sourceFileName) {
+    const stem = path.parse(sourceFileName).name.toLowerCase();
+    if (t === stem || slugify(t) === slugify(stem)) return true;
+  }
+  if (t === slug.toLowerCase()) return true;
+  return false;
+}
+
 function formatTitleForReelPy(title: string): string {
   // reel.py splits lines on literal two-char "\\n"
   return title.replace(/\r\n/g, "\n").replace(/\n/g, "\\n");
@@ -338,7 +514,9 @@ export class ReelService {
     private readonly studioDb: StudioDb,
     private readonly settingsService: SettingsService,
     private readonly planService: PlanService,
-    private readonly agentRegistry: AgentRegistry
+    private readonly agentRegistry: AgentRegistry,
+    private readonly backgroundManager?: BackgroundAgentManager,
+    private readonly memoryService?: MemoryService
   ) {}
 
   private getReelsDir(): string {
@@ -380,7 +558,7 @@ export class ReelService {
   private loadContentItemsLite(): ContentItemLiteRow[] {
     return this.studioDb.db
       .prepare(
-        `SELECT id, type, title, status, hook_title, date, reel_dir
+        `SELECT id, type, title, status, hook_title, date, reel_dir, in_plan
          FROM content_items`
       )
       .all() as unknown as ContentItemLiteRow[];
@@ -554,6 +732,7 @@ export class ReelService {
     const sdrRel = findWorkArtifact("sdr.mov");
     const transcriptRel = findWorkArtifact("transcript.json");
     const sheetImage = findWorkArtifact("sheet.jpg");
+    const sourceSheetImage = findWorkArtifact("source_sheet.jpg");
 
     // Discover output video and cover image
     let outputVideo: string | null = null;
@@ -642,6 +821,7 @@ export class ReelService {
       itemId: matchedItem?.id ?? null,
       itemTitle: matchedItem?.title ?? null,
       itemStatus: (matchedItem?.status as ContentStatus | undefined) ?? null,
+      inPlan: matchedItem ? matchedItem.in_plan !== 0 : false,
       hookTitle: matchedItem?.hook_title ?? "",
       sourceVideos,
       activeSource,
@@ -651,6 +831,7 @@ export class ReelService {
       outputVideo,
       coverImage,
       sheetImage,
+      sourceSheetImage,
       latestJob,
       updatedAt: new Date(maxMtime || Date.now()).toISOString(),
     };
@@ -726,15 +907,25 @@ export class ReelService {
       }
     }
 
+    const analysis = this.getAnalysis(slug);
+
     return {
       ...summary,
       globalConfig,
       localConfig,
       mergedConfig,
       transcript,
+      analysis,
       jobs,
       revisions,
     };
+  }
+
+  getAnalysis(slug: string): ReelAnalysis | null {
+    const row = this.studioDb.db
+      .prepare("SELECT * FROM reel_analyses WHERE reel_dir = ?")
+      .get(slug) as ReelAnalysisRow | undefined;
+    return row ? parseAnalysisRow(row) : null;
   }
 
   scanIntake(): IntakeScanCandidate[] {
@@ -930,6 +1121,42 @@ export class ReelService {
     });
   }
 
+  private createSpontaneousItem(
+    targetSlug: string,
+    originalName: string,
+    opts: { projectId?: string; title?: string }
+  ): ContentItem {
+    const projectId = opts.projectId?.trim() || DEFAULT_PROJECT_ID;
+    const plan = this.planService.listPlan(projectId);
+    const topic =
+      plan.topics.find((t) => t.id === "reels") ??
+      plan.topics[0] ??
+      this.planService.listPlan().topics[0];
+    const topicId = topic?.id ?? "general";
+
+    const stem = path.parse(originalName).name.trim();
+    const looksGeneric =
+      !stem ||
+      /^(img|mov|vid|video|screen|recording)[\s_-]*\d*$/i.test(stem) ||
+      /^\d+$/.test(stem);
+    const initialTitle =
+      opts.title?.trim() ||
+      (looksGeneric ? `Быстрый рилс · ${todayLocalIso().slice(5)}` : stem.replace(/[_-]+/g, " "));
+
+    return this.planService.createItem({
+      projectId,
+      topicId,
+      type: "reel",
+      title: initialTitle,
+      status: "filmed",
+      reelGoal: "reach",
+      format: "story",
+      hookTitle: "",
+      reelDir: targetSlug,
+      inPlan: false,
+    });
+  }
+
   importSourceVideo(input: ImportSourceVideoInput): ReelProjectDetail {
     const srcPath = path.resolve(input.filePath);
     if (!fs.existsSync(srcPath) || !fs.statSync(srcPath).isFile()) {
@@ -969,14 +1196,34 @@ export class ReelService {
       copyFileSafe(srcPath, destPath);
     }
 
-    this.linkItemAfterImport(linkedItem, targetSlug);
+    if (linkedItem) {
+      this.linkItemAfterImport(linkedItem, targetSlug);
+    } else if (input.spontaneous) {
+      const existing = this.matchItemToFolder(
+        targetSlug,
+        targetDir,
+        this.loadContentItemsLite()
+      );
+      if (!existing) {
+        this.createSpontaneousItem(targetSlug, originalName, {
+          projectId: input.projectId,
+          title: input.title,
+        });
+      }
+    }
     return this.getProject(targetSlug);
   }
 
   importUploadedVideo(
     tempFilePath: string,
     originalName: string,
-    opts: { itemId?: string; slug?: string } = {}
+    opts: {
+      itemId?: string;
+      slug?: string;
+      spontaneous?: boolean;
+      projectId?: string;
+      title?: string;
+    } = {}
   ): ReelProjectDetail {
     if (!fs.existsSync(tempFilePath)) {
       throw new ReelServiceError("Загруженный временный файл не найден", 400);
@@ -993,7 +1240,21 @@ export class ReelService {
     const destPath = path.join(targetDir, finalName);
     moveFileSafe(tempFilePath, destPath);
 
-    this.linkItemAfterImport(linkedItem, targetSlug);
+    if (linkedItem) {
+      this.linkItemAfterImport(linkedItem, targetSlug);
+    } else if (opts.spontaneous) {
+      const existing = this.matchItemToFolder(
+        targetSlug,
+        targetDir,
+        this.loadContentItemsLite()
+      );
+      if (!existing) {
+        this.createSpontaneousItem(targetSlug, finalName, {
+          projectId: opts.projectId,
+          title: opts.title,
+        });
+      }
+    }
     return this.getProject(targetSlug);
   }
 
@@ -1571,9 +1832,644 @@ export class ReelService {
     };
   }
 
+  private runJobAndWait(
+    slug: string,
+    input: StartJobInput,
+    onProgress?: (job: ReelJob) => void
+  ): Promise<ReelJob> {
+    return new Promise((resolve, reject) => {
+      let started: ReelJob;
+      try {
+        started = this.startJob(slug, input);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+
+      if (started.status === "success") {
+        resolve(started);
+        return;
+      }
+      if (started.status === "error") {
+        reject(new Error(started.error || "Ошибка выполнения задачи монтажа"));
+        return;
+      }
+
+      const unsub = this.subscribeJob(started.id, (ev) => {
+        if (ev.job && onProgress) {
+          onProgress(ev.job);
+        }
+        if (ev.type === "done" || ev.job?.status === "success") {
+          unsub();
+          resolve(ev.job);
+        } else if (ev.type === "error" || ev.job?.status === "error") {
+          unsub();
+          reject(new Error(ev.job?.error || "Ошибка сборки ролика"));
+        }
+      });
+    });
+  }
+
+  async analyzeProject(slug: string): Promise<{
+    analysis: ReelAnalysis;
+    detail: ReelProjectDetail;
+  }> {
+    const detail = this.getProject(slug);
+    if (!detail.transcript || !detail.transcript.segments?.length) {
+      throw new ReelServiceError(
+        "Сначала сделайте расшифровку видео, чтобы ИИ-редактор мог его разобрать",
+        400
+      );
+    }
+
+    const framePaths: string[] = [];
+    const attachments: ChatAttachment[] = [];
+    const candidateSheets = [detail.sourceSheetImage, detail.sheetImage].filter(
+      (p): p is string => Boolean(p)
+    );
+    for (const rel of candidateSheets) {
+      const abs = this.assertInsideDir(detail.dirPath, path.join(detail.dirPath, rel));
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        framePaths.push(abs);
+        attachments.push({
+          kind: "image",
+          path: abs,
+          name: path.basename(abs),
+        });
+      }
+    }
+
+    const linkedItem = detail.itemId ? this.planService.getItem(detail.itemId) : null;
+    const docs = this.settingsService.getWorkspaceDocs();
+    if (this.memoryService) {
+      const memBlock = this.memoryService.formatForPrompt(
+        linkedItem?.projectId ?? DEFAULT_PROJECT_ID
+      );
+      if (memBlock) {
+        docs.authorMemory = memBlock;
+      }
+    }
+
+    const prompt = buildReelAnalyzePrompt(
+      detail.transcript,
+      detail.localConfig,
+      detail.globalConfig,
+      framePaths,
+      linkedItem
+        ? {
+            title: linkedItem.title,
+            notes: linkedItem.notes,
+            hookTitle: linkedItem.hookTitle,
+          }
+        : undefined,
+      docs
+    );
+
+    const aiRes = await this.agentRegistry.runText("montage", prompt, {
+      attachments,
+    });
+    const parsed = extractJsonObject(aiRes.text);
+
+    const summary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
+    const suggestedTitle =
+      typeof parsed.suggestedTitle === "string" ? parsed.suggestedTitle.trim() : "";
+    const suggestedCaption =
+      typeof parsed.suggestedCaption === "string" ? parsed.suggestedCaption.trim() : "";
+    const hookAssessment =
+      typeof parsed.hookAssessment === "string" ? parsed.hookAssessment.trim() : "";
+    const visualNotes =
+      typeof parsed.visualNotes === "string" ? parsed.visualNotes.trim() : "";
+
+    const autoFixes: Record<string, string> = {};
+    if (isPlainObject(parsed.autoFixes)) {
+      for (const [k, v] of Object.entries(parsed.autoFixes)) {
+        if (k.trim() && typeof v === "string" && v.trim() && k.trim() !== v.trim()) {
+          autoFixes[k.trim()] = v.trim();
+        }
+      }
+    }
+
+    const suggestions = normalizeSuggestions(parsed.suggestions);
+
+    // Apply clean whisper typo fixes to local reel.json without overwriting existing user fixes
+    if (Object.keys(autoFixes).length > 0) {
+      const nextLocal: ReelConfig = {
+        ...detail.localConfig,
+        fixes: {
+          ...autoFixes,
+          ...(detail.localConfig.fixes ?? {}),
+        },
+      };
+      writeJsonAtomic(path.join(detail.dirPath, "reel.json"), nextLocal);
+    }
+
+    // Update linked item metadata gently (never touch hookTitle so live hook stays untouched)
+    if (linkedItem) {
+      const patch: Record<string, unknown> = {};
+      if (
+        suggestedTitle &&
+        isPlaceholderTitle(linkedItem.title, slug, detail.activeSource)
+      ) {
+        patch.title = suggestedTitle;
+      }
+      if (suggestedCaption && !linkedItem.caption?.trim()) {
+        patch.caption = suggestedCaption;
+      }
+      if (summary && !linkedItem.notes?.trim()) {
+        patch.notes = summary;
+      }
+      const fullTranscriptText =
+        detail.transcript.text?.trim() ||
+        detail.transcript.segments.map((s) => s.text.trim()).join(" ").trim();
+      if (fullTranscriptText && !linkedItem.body?.trim()) {
+        patch.body = fullTranscriptText;
+      }
+      if (Object.keys(patch).length > 0) {
+        this.planService.updateItem(linkedItem.id, patch);
+      }
+    }
+
+    const now = new Date().toISOString();
+    const existingRow = this.studioDb.db
+      .prepare("SELECT id, created_at FROM reel_analyses WHERE reel_dir = ?")
+      .get(slug) as { id: string; created_at: string } | undefined;
+
+    const analysisId = existingRow?.id ?? `ran-${crypto.randomUUID().slice(0, 10)}`;
+    const createdAt = existingRow?.created_at ?? now;
+
+    this.studioDb.db
+      .prepare(
+        `INSERT INTO reel_analyses (
+           id, reel_dir, item_id, summary, suggested_title, suggested_caption,
+           hook_assessment, visual_notes, auto_fixes_json, suggestions_json,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(reel_dir) DO UPDATE SET
+           item_id = excluded.item_id,
+           summary = excluded.summary,
+           suggested_title = excluded.suggested_title,
+           suggested_caption = excluded.suggested_caption,
+           hook_assessment = excluded.hook_assessment,
+           visual_notes = excluded.visual_notes,
+           auto_fixes_json = excluded.auto_fixes_json,
+           suggestions_json = excluded.suggestions_json,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        analysisId,
+        slug,
+        linkedItem?.id ?? detail.itemId ?? null,
+        summary,
+        suggestedTitle,
+        suggestedCaption,
+        hookAssessment,
+        visualNotes,
+        JSON.stringify(autoFixes),
+        JSON.stringify(suggestions),
+        createdAt,
+        now
+      );
+
+    const updatedDetail = this.getProject(slug);
+    return {
+      analysis: updatedDetail.analysis!,
+      detail: updatedDetail,
+    };
+  }
+
+  startAnalyzeBackground(slug: string): {
+    backgroundJob: AgentBackgroundJob;
+    detail: ReelProjectDetail;
+  } {
+    const detail = this.getProject(slug);
+    if (!this.backgroundManager) {
+      throw new ReelServiceError("Менеджер фоновых задач недоступен", 500);
+    }
+
+    const entry = this.backgroundManager.createJob({
+      kind: "reel_analyze",
+      label: `Разбор рилса: ${detail.itemTitle || slug}`,
+      itemId: detail.itemId ?? null,
+      reelSlug: slug,
+      stage: "ИИ-редактор смотрит текст и кадры...",
+    });
+
+    void (async () => {
+      try {
+        this.backgroundManager?.updateJob(entry.job.id, { progress: 35 });
+        const { analysis } = await this.analyzeProject(slug);
+        this.backgroundManager?.updateJob(entry.job.id, {
+          status: "success",
+          progress: 100,
+          stage: "Разбор готов",
+          resultText: analysis.summary,
+          finishedAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        this.backgroundManager?.updateJob(entry.job.id, {
+          status: "error",
+          stage: "Ошибка разбора",
+          error: err instanceof Error ? err.message : String(err),
+          finishedAt: new Date().toISOString(),
+        });
+      }
+    })();
+
+    return { backgroundJob: { ...entry.job }, detail };
+  }
+
+  startAutoProduce(
+    slug: string,
+    opts?: { skipRender?: boolean }
+  ): {
+    backgroundJob: AgentBackgroundJob;
+    detail: ReelProjectDetail;
+  } {
+    const detail = this.getProject(slug);
+    if (!detail.activeSource) {
+      throw new ReelServiceError("В папке проекта нет исходного видео", 400);
+    }
+    if (!this.backgroundManager) {
+      throw new ReelServiceError("Менеджер фоновых задач недоступен", 500);
+    }
+
+    const entry = this.backgroundManager.createJob({
+      kind: "reel_auto_produce",
+      label: `Авто-монтаж: ${detail.itemTitle || slug}`,
+      itemId: detail.itemId ?? null,
+      reelSlug: slug,
+      stage: "Расшифровка и раскадровка...",
+    });
+
+    void (async () => {
+      try {
+        let current = this.getProject(slug);
+        if (!current.hasTranscript || !current.sourceSheetImage) {
+          this.backgroundManager?.updateJob(entry.job.id, {
+            stage: "Расшифровка речи и раскадровка...",
+            progress: 12,
+          });
+          await this.runJobAndWait(slug, { step: "transcribe" }, (j) => {
+            const mapped = 12 + Math.round((j.progress / 100) * 30);
+            this.backgroundManager?.updateJob(entry.job.id, {
+              stage: j.currentStage || "Расшифровка речи...",
+              progress: Math.min(42, mapped),
+            });
+          });
+        }
+
+        this.backgroundManager?.updateJob(entry.job.id, {
+          stage: "ИИ-редактор разбирает видео и кадры...",
+          progress: 48,
+        });
+        try {
+          const { analysis } = await this.analyzeProject(slug);
+          if (analysis.suggestedTitle) {
+            this.backgroundManager?.updateJob(entry.job.id, {
+              stage: "Советы готовы, собираю ролик...",
+              progress: 62,
+            });
+          }
+        } catch (analyzeErr) {
+          // Non-fatal: continue rendering even if AI review fails, store warning in stage
+          this.backgroundManager?.updateJob(entry.job.id, {
+            stage: `Разбор ИИ пропущен (${analyzeErr instanceof Error ? analyzeErr.message.slice(0, 80) : "ошибка"}), собираю ролик...`,
+            progress: 62,
+          });
+        }
+
+        if (!opts?.skipRender) {
+          current = this.getProject(slug);
+          this.backgroundManager?.updateJob(entry.job.id, {
+            stage: "Авто-монтаж: паузы, зумы, звук, субтитры...",
+            progress: 66,
+          });
+          await this.runJobAndWait(
+            slug,
+            {
+              step: "render",
+              // Respect user's choice: never force a hook badge if hookTitle is empty
+              title: current.hookTitle ?? "",
+            },
+            (j) => {
+              const mapped = 66 + Math.round((j.progress / 100) * 32);
+              this.backgroundManager?.updateJob(entry.job.id, {
+                stage: j.currentStage || "Сборка ролика...",
+                progress: Math.min(98, mapped),
+              });
+            }
+          );
+        }
+
+        this.backgroundManager?.updateJob(entry.job.id, {
+          status: "success",
+          progress: 100,
+          stage: "Готово",
+          finishedAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        this.backgroundManager?.updateJob(entry.job.id, {
+          status: "error",
+          stage: "Ошибка авто-монтажа",
+          error: err instanceof Error ? err.message : String(err),
+          finishedAt: new Date().toISOString(),
+        });
+      }
+    })();
+
+    return { backgroundJob: { ...entry.job }, detail };
+  }
+
+  updateSuggestion(
+    slug: string,
+    suggestionId: string,
+    action: "apply" | "dismiss" | "reopen"
+  ): { analysis: ReelAnalysis; detail: ReelProjectDetail } {
+    const detail = this.getProject(slug);
+    const analysis = detail.analysis;
+    if (!analysis) {
+      throw new ReelServiceError("Разбор ИИ для этого ролика не найден", 404);
+    }
+
+    const idx = analysis.suggestions.findIndex((s) => s.id === suggestionId);
+    if (idx === -1) {
+      throw new ReelServiceError("Совет не найден", 404);
+    }
+
+    const suggestion = { ...analysis.suggestions[idx] };
+    let nextLocal = deepMergeConfig(
+      {},
+      detail.localConfig as Record<string, unknown>
+    ) as ReelConfig;
+    let configChanged = false;
+
+    const normText = (t: string) => t.trim().toLowerCase().replace(/\s+/g, " ");
+
+    if (action === "apply") {
+      if (suggestion.kind === "cut" && suggestion.phrase?.trim()) {
+        const currentDrop = [...(nextLocal.cut?.drop ?? [])];
+        const targetNorm = normText(suggestion.phrase);
+        if (!currentDrop.some((d) => normText(d) === targetNorm)) {
+          currentDrop.push(suggestion.phrase.trim());
+          nextLocal = {
+            ...nextLocal,
+            cut: { ...(nextLocal.cut ?? {}), drop: currentDrop },
+          };
+          configChanged = true;
+        }
+      }
+      if (suggestion.configPatch && isPlainObject(suggestion.configPatch)) {
+        const safePatch = { ...suggestion.configPatch };
+        delete safePatch.title; // never overwrite title style unexpectedly
+        nextLocal = deepMergeConfig(
+          nextLocal as Record<string, unknown>,
+          safePatch
+        ) as ReelConfig;
+        configChanged = true;
+      }
+      suggestion.status = "applied";
+    } else if (action === "dismiss") {
+      suggestion.status = "dismissed";
+    } else if (action === "reopen") {
+      if (suggestion.kind === "cut" && suggestion.phrase?.trim()) {
+        const currentDrop = nextLocal.cut?.drop ?? [];
+        const targetNorm = normText(suggestion.phrase);
+        const filtered = currentDrop.filter((d) => normText(d) !== targetNorm);
+        if (filtered.length !== currentDrop.length) {
+          nextLocal = {
+            ...nextLocal,
+            cut: { ...(nextLocal.cut ?? {}), drop: filtered },
+          };
+          configChanged = true;
+        }
+      }
+      suggestion.status = "open";
+    }
+
+    if (configChanged) {
+      writeJsonAtomic(path.join(detail.dirPath, "reel.json"), nextLocal);
+    }
+
+    const nextSuggestions = [...analysis.suggestions];
+    nextSuggestions[idx] = suggestion;
+
+    this.studioDb.db
+      .prepare(
+        "UPDATE reel_analyses SET suggestions_json = ?, updated_at = ? WHERE reel_dir = ?"
+      )
+      .run(JSON.stringify(nextSuggestions), new Date().toISOString(), slug);
+
+    const updatedDetail = this.getProject(slug);
+    return { analysis: updatedDetail.analysis!, detail: updatedDetail };
+  }
+
+  private saveOverlayImage(
+    dirPath: string,
+    input: { imageDataUrl?: string; tempFilePath?: string; originalName?: string }
+  ): { relPath: string; fileName: string } {
+    const ovDir = path.join(dirPath, "overlays");
+    fs.mkdirSync(ovDir, { recursive: true });
+    const idPart = `${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+
+    if (input.imageDataUrl) {
+      const match = input.imageDataUrl.match(
+        /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i
+      );
+      if (!match) {
+        throw new ReelServiceError(
+          "Поддерживаются только изображения PNG, JPG и WebP",
+          400
+        );
+      }
+      const extRaw = match[1].toLowerCase();
+      const ext = extRaw === "jpeg" ? "jpg" : extRaw;
+      const buffer = Buffer.from(match[2].replace(/\s+/g, ""), "base64");
+      if (buffer.length > MAX_SCREENSHOT_BYTES) {
+        throw new ReelServiceError("Изображение слишком большое (максимум 20 МБ)", 400);
+      }
+      const fileName = `ov-${idPart}.${ext}`;
+      fs.writeFileSync(path.join(ovDir, fileName), buffer);
+      return { relPath: path.posix.join("overlays", fileName), fileName };
+    }
+
+    if (input.tempFilePath && fs.existsSync(input.tempFilePath)) {
+      const extRaw = path
+        .extname(input.originalName || input.tempFilePath)
+        .toLowerCase()
+        .replace(".", "");
+      const ext = ["png", "jpg", "jpeg", "webp"].includes(extRaw)
+        ? extRaw === "jpeg"
+          ? "jpg"
+          : extRaw
+        : "png";
+      const fileName = `ov-${idPart}.${ext}`;
+      moveFileSafe(input.tempFilePath, path.join(ovDir, fileName));
+      return { relPath: path.posix.join("overlays", fileName), fileName };
+    }
+
+    throw new ReelServiceError("Не передано изображение для вставки", 400);
+  }
+
+  addOverlay(
+    slug: string,
+    input: AddOverlayInput
+  ): { overlay: ReelOverlay; detail: ReelProjectDetail } {
+    const detail = this.getProject(slug);
+    const saved = this.saveOverlayImage(detail.dirPath, input);
+
+    const overlay: ReelOverlay = {
+      id: `ov-${crypto.randomUUID().slice(0, 8)}`,
+      file: saved.relPath,
+      ...(input.atPhrase?.trim() ? { at_phrase: input.atPhrase.trim() } : {}),
+      ...(input.toPhrase?.trim() ? { to_phrase: input.toPhrase.trim() } : {}),
+      ...(typeof input.startSec === "number" && Number.isFinite(input.startSec)
+        ? { start_sec: Math.max(0, input.startSec) }
+        : {}),
+      duration:
+        typeof input.duration === "number" && Number.isFinite(input.duration)
+          ? Math.max(0.5, Math.min(20, input.duration))
+          : 4,
+      mode: input.mode === "fullscreen" ? "fullscreen" : "card",
+      ...(input.label?.trim() ? { label: input.label.trim() } : {}),
+      hide_captions: Boolean(input.hideCaptions),
+    };
+
+    const currentOverlays = Array.isArray(detail.localConfig.overlays)
+      ? [...detail.localConfig.overlays]
+      : [];
+    currentOverlays.push(overlay);
+
+    const nextLocal: ReelConfig = {
+      ...detail.localConfig,
+      overlays: currentOverlays,
+    };
+    writeJsonAtomic(path.join(detail.dirPath, "reel.json"), nextLocal);
+
+    if (input.suggestionId && detail.analysis) {
+      const nextSuggestions = detail.analysis.suggestions.map((s) =>
+        s.id === input.suggestionId
+          ? {
+              ...s,
+              status: "applied" as ReelSuggestionStatus,
+              appliedOverlayId: overlay.id,
+            }
+          : s
+      );
+      this.studioDb.db
+        .prepare(
+          "UPDATE reel_analyses SET suggestions_json = ?, updated_at = ? WHERE reel_dir = ?"
+        )
+        .run(JSON.stringify(nextSuggestions), new Date().toISOString(), slug);
+    }
+
+    return { overlay, detail: this.getProject(slug) };
+  }
+
+  updateOverlay(
+    slug: string,
+    overlayId: string,
+    patch: UpdateOverlayInput
+  ): { overlay: ReelOverlay; detail: ReelProjectDetail } {
+    const detail = this.getProject(slug);
+    const currentOverlays = Array.isArray(detail.localConfig.overlays)
+      ? [...detail.localConfig.overlays]
+      : [];
+    const idx = currentOverlays.findIndex((o) => o.id === overlayId);
+    if (idx === -1) {
+      throw new ReelServiceError("Вставка не найдена", 404);
+    }
+
+    const existing = { ...currentOverlays[idx] };
+    if (patch.atPhrase !== undefined) {
+      if (patch.atPhrase.trim()) existing.at_phrase = patch.atPhrase.trim();
+      else delete existing.at_phrase;
+    }
+    if (patch.toPhrase !== undefined) {
+      if (patch.toPhrase.trim()) existing.to_phrase = patch.toPhrase.trim();
+      else delete existing.to_phrase;
+    }
+    if (patch.startSec !== undefined) {
+      if (typeof patch.startSec === "number" && Number.isFinite(patch.startSec)) {
+        existing.start_sec = Math.max(0, patch.startSec);
+      } else {
+        delete existing.start_sec;
+      }
+    }
+    if (typeof patch.duration === "number" && Number.isFinite(patch.duration)) {
+      existing.duration = Math.max(0.5, Math.min(20, patch.duration));
+    }
+    if (patch.mode === "card" || patch.mode === "fullscreen") {
+      existing.mode = patch.mode;
+    }
+    if (patch.label !== undefined) {
+      if (patch.label.trim()) existing.label = patch.label.trim();
+      else delete existing.label;
+    }
+    if (patch.hideCaptions !== undefined) {
+      existing.hide_captions = Boolean(patch.hideCaptions);
+    }
+
+    currentOverlays[idx] = existing;
+    writeJsonAtomic(path.join(detail.dirPath, "reel.json"), {
+      ...detail.localConfig,
+      overlays: currentOverlays,
+    });
+
+    return { overlay: existing, detail: this.getProject(slug) };
+  }
+
+  deleteOverlay(slug: string, overlayId: string): ReelProjectDetail {
+    const detail = this.getProject(slug);
+    const currentOverlays = Array.isArray(detail.localConfig.overlays)
+      ? [...detail.localConfig.overlays]
+      : [];
+    const target = currentOverlays.find((o) => o.id === overlayId);
+    if (!target) {
+      throw new ReelServiceError("Вставка не найдена", 404);
+    }
+
+    const filtered = currentOverlays.filter((o) => o.id !== overlayId);
+    writeJsonAtomic(path.join(detail.dirPath, "reel.json"), {
+      ...detail.localConfig,
+      overlays: filtered,
+    });
+
+    // Clean up image file inside overlays/ safely
+    try {
+      const fileAbs = this.assertInsideDir(
+        path.join(detail.dirPath, "overlays"),
+        path.join(detail.dirPath, target.file)
+      );
+      if (fs.existsSync(fileAbs)) fs.unlinkSync(fileAbs);
+    } catch {
+      // ignore if outside overlays/ or already deleted
+    }
+
+    // Reopen any suggestion linked to this overlay
+    if (detail.analysis) {
+      let changed = false;
+      const nextSuggestions = detail.analysis.suggestions.map((s) => {
+        if (s.appliedOverlayId === overlayId) {
+          changed = true;
+          return { ...s, status: "open" as ReelSuggestionStatus, appliedOverlayId: null };
+        }
+        return s;
+      });
+      if (changed) {
+        this.studioDb.db
+          .prepare(
+            "UPDATE reel_analyses SET suggestions_json = ?, updated_at = ? WHERE reel_dir = ?"
+          )
+          .run(JSON.stringify(nextSuggestions), new Date().toISOString(), slug);
+      }
+    }
+
+    return this.getProject(slug);
+  }
+
   resolveMediaFile(
     slug: string,
-    kind: "output" | "source" | "cover" | "sheet" | "revision",
+    kind: "output" | "source" | "cover" | "sheet" | "source_sheet" | "revision" | "overlay",
     fileName?: string
   ): ResolvedMediaFile {
     const detail = this.getProject(slug);
@@ -1629,12 +2525,26 @@ export class ReelService {
         }
         break;
       }
+      case "source_sheet": {
+        if (detail.sourceSheetImage) {
+          candidatePath = path.join(dirPath, detail.sourceSheetImage);
+        }
+        break;
+      }
       case "revision": {
         if (!fileName) {
           throw new ReelServiceError("Не указан файл скриншота ревизии", 400);
         }
         const safeName = path.basename(fileName);
         candidatePath = path.join(dirPath, ".revisions", safeName);
+        break;
+      }
+      case "overlay": {
+        if (!fileName) {
+          throw new ReelServiceError("Не указан файл вставки", 400);
+        }
+        const safeName = path.basename(fileName);
+        candidatePath = path.join(dirPath, "overlays", safeName);
         break;
       }
       default:

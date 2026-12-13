@@ -21,6 +21,7 @@ import {
 import {
   Archive,
   ArrowRight,
+  CalendarPlus,
   Camera,
   Check,
   ChevronDown,
@@ -44,6 +45,7 @@ import {
   Trash2,
   Wand2,
   X,
+  Zap,
 } from "lucide-react";
 import { api } from "../api/client";
 import {
@@ -59,6 +61,7 @@ import {
 import { MontagePage } from "./MontagePage";
 
 export interface ReelsPageProps {
+  projectId?: string;
   topics: Topic[];
   items: ContentItem[];
   selectedItemId: string | null;
@@ -175,6 +178,7 @@ function extractFolderSlug(item: ContentItem): string | null {
 }
 
 export function ReelsPage({
+  projectId,
   topics,
   items,
   selectedItemId,
@@ -204,6 +208,11 @@ export function ReelsPage({
   const [showHistory, setShowHistory] = useState(false);
   const [ideaExpanded, setIdeaExpanded] = useState(false);
   const [reelProjects, setReelProjects] = useState<ReelProjectSummary[]>([]);
+  const [quickUploading, setQuickUploading] = useState(false);
+  const [promotingToPlan, setPromotingToPlan] = useState(false);
+  const [railDragOver, setRailDragOver] = useState(false);
+  const [mountedQuickSlug, setMountedQuickSlug] = useState<string | null>(null);
+  const quickVideoInputRef = useRef<HTMLInputElement | null>(null);
 
   // Fetch reel folders so we can show film indicators and resolve slugs cleanly
   const loadReelProjects = useCallback(async () => {
@@ -616,6 +625,7 @@ export function ReelsPage({
   const handleCreateNewReel = async () => {
     try {
       const created = await api.createItem({
+        projectId,
         title: "Новый рилс",
         type: "reel",
         topicId: topics[0]?.id || "general",
@@ -632,6 +642,100 @@ export function ReelsPage({
       onSelectItemId(created.id);
     } catch {
       // ignore
+    }
+  };
+
+  const handleQuickVideoUpload = async (file: File) => {
+    setQuickUploading(true);
+    try {
+      const form = new FormData();
+      form.append("video", file);
+      form.append("spontaneous", "true");
+      form.append("autoProduce", "true");
+      if (projectId) form.append("projectId", projectId);
+
+      const res = await fetch("/api/reels/intake/upload", {
+        method: "POST",
+        body: form,
+      });
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errData.error || `HTTP ${res.status}`);
+      }
+      const created = (await res.json()) as { slug: string; itemId?: string | null };
+      await Promise.all([onRefreshPlan(), loadReelProjects(), onRefreshJobs?.()]);
+      setListMode("active");
+      setMountedQuickSlug(created.slug);
+      if (created.itemId) {
+        hydratedIdRef.current = null;
+        onSelectItemId(created.itemId);
+      }
+      setStage("montage");
+      showToast("Видео добавлено · запущен авто-монтаж");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Не удалось загрузить видео");
+    } finally {
+      setQuickUploading(false);
+    }
+  };
+
+  const handleQuickPickVideo = async () => {
+    const native = (
+      window as unknown as {
+        studioNative?: { pickVideoFile?: (defaultPath?: string) => Promise<string | null> };
+      }
+    ).studioNative;
+    if (native?.pickVideoFile) {
+      const picked = await native.pickVideoFile();
+      if (!picked) return;
+      setQuickUploading(true);
+      try {
+        const res = await fetch("/api/reels/intake/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            filePath: picked,
+            copyMode: "copy",
+            spontaneous: true,
+            autoProduce: true,
+            projectId,
+          }),
+        });
+        if (!res.ok) {
+          const errData = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errData.error || `HTTP ${res.status}`);
+        }
+        const created = (await res.json()) as { slug: string; itemId?: string | null };
+        await Promise.all([onRefreshPlan(), loadReelProjects(), onRefreshJobs?.()]);
+        setListMode("active");
+        setMountedQuickSlug(created.slug);
+        if (created.itemId) {
+          hydratedIdRef.current = null;
+          onSelectItemId(created.itemId);
+        }
+        setStage("montage");
+        showToast("Видео добавлено · запущен авто-монтаж");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "Не удалось импортировать видео");
+      } finally {
+        setQuickUploading(false);
+      }
+      return;
+    }
+    quickVideoInputRef.current?.click();
+  };
+
+  const handlePromoteToPlan = async (item: ContentItem) => {
+    if (promotingToPlan) return;
+    setPromotingToPlan(true);
+    try {
+      await api.updateItem(item.id, { inPlan: true });
+      await onRefreshPlan();
+      showToast("Добавлено в План");
+    } catch {
+      showToast("Не удалось добавить в План");
+    } finally {
+      setPromotingToPlan(false);
     }
   };
 
@@ -992,21 +1096,65 @@ export function ReelsPage({
       className="h-full flex overflow-hidden bg-[#0a101f]"
     >
       {/* Left rail: Reels list (1:1 visual parity with TgStudioPage) */}
-      <aside className="w-60 shrink-0 border-r border-white/[0.07] bg-[#0d1526] flex flex-col">
+      <aside
+        onDragOver={(e) => {
+          e.preventDefault();
+          setRailDragOver(true);
+        }}
+        onDragLeave={() => setRailDragOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setRailDragOver(false);
+          const f = e.dataTransfer.files?.[0];
+          if (f) void handleQuickVideoUpload(f);
+        }}
+        className={`w-60 shrink-0 border-r bg-[#0d1526] flex flex-col transition-colors ${
+          railDragOver ? "border-amber-400 bg-amber-400/5" : "border-white/[0.07]"
+        }`}
+      >
+        <input
+          ref={quickVideoInputRef}
+          type="file"
+          accept="video/*,.mov,.mp4,.m4v"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) void handleQuickVideoUpload(f);
+            e.target.value = "";
+          }}
+        />
         <div className="p-3 border-b border-white/[0.07] space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center justify-between gap-1.5">
             <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
               REELS
             </h2>
-            <button
-              type="button"
-              data-testid="script-new-reel-btn"
-              onClick={() => void handleCreateNewReel()}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-amber-400 hover:bg-amber-300 text-slate-950 cursor-pointer"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Новый
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                data-testid="quick-reel-upload-btn"
+                disabled={quickUploading}
+                onClick={() => void handleQuickPickVideo()}
+                title="Закинуть готовое видео без плана"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold bg-amber-400 hover:bg-amber-300 text-slate-950 disabled:opacity-50 cursor-pointer"
+              >
+                {quickUploading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Zap className="h-3.5 w-3.5" />
+                )}
+                Видео
+              </button>
+              <button
+                type="button"
+                data-testid="script-new-reel-btn"
+                onClick={() => void handleCreateNewReel()}
+                title="Новый сценарий"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.09] text-slate-200 cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Идея
+              </button>
+            </div>
           </div>
 
           <div
@@ -1086,7 +1234,11 @@ export function ReelsPage({
                   data-testid={`script-item-${item.id}`}
                   onClick={() => {
                     hydratedIdRef.current = null;
+                    setMountedQuickSlug(null);
                     onSelectItemId(item.id);
+                    if (item.inPlan === false) {
+                      setStage("montage");
+                    }
                   }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
@@ -1145,8 +1297,19 @@ export function ReelsPage({
                   </div>
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <StatusBadge status={item.status} />
-                    <ReelGoalBadge goal={item.reelGoal} />
-                    <FormatBadge format={item.format} />
+                    {item.inPlan === false ? (
+                      <span
+                        data-testid={`reel-spontaneous-badge-${item.id}`}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-amber-400/12 text-amber-300 border border-amber-400/25"
+                      >
+                        Без плана
+                      </span>
+                    ) : (
+                      <>
+                        <ReelGoalBadge goal={item.reelGoal} />
+                        <FormatBadge format={item.format} />
+                      </>
+                    )}
                   </div>
                   {item.series?.trim() && (
                     <div className="text-[10.5px] text-slate-400 truncate">
@@ -1197,6 +1360,23 @@ export function ReelsPage({
           </div>
 
           <div className="flex items-center gap-1.5">
+            {selectedItem && selectedItem.inPlan === false && (
+              <button
+                type="button"
+                data-testid="reel-promote-to-plan-btn"
+                disabled={promotingToPlan}
+                onClick={() => void handlePromoteToPlan(selectedItem)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium bg-amber-400/12 hover:bg-amber-400/22 text-amber-300 border border-amber-400/30 disabled:opacity-45 transition-colors cursor-pointer"
+              >
+                {promotingToPlan ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <CalendarPlus className="h-3.5 w-3.5" />
+                )}
+                В план
+              </button>
+            )}
+
             {selectedItem && (
               <button
                 type="button"
@@ -2054,8 +2234,16 @@ export function ReelsPage({
           <div className="flex-1 min-h-0 overflow-hidden">
             <MontagePage
               embedded
-              initialSlug={derivedSlug}
+              projectId={projectId}
+              initialSlug={mountedQuickSlug || derivedSlug}
               linkedItem={syncedSelectedItem}
+              backgroundJobs={backgroundJobs}
+              onRefreshPlan={onRefreshPlan}
+              onRefreshJobs={onRefreshJobs}
+              onSelectItemId={(id) => {
+                hydratedIdRef.current = null;
+                onSelectItemId(id);
+              }}
               onOpenItem={(itemId, tab) => {
                 if (tab === "tg") {
                   onOpenTgItem(itemId);

@@ -1,7 +1,13 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import type { LintFinding, LintResult } from "@studio/shared";
+import type { ArticlePlatform, LintFinding, LintResult } from "@studio/shared";
+import { checkHabrCompliance } from "./habrCompliance.js";
 import type { SettingsService } from "./settingsService.js";
+
+export interface LintCheckOptions {
+  platform?: ArticlePlatform;
+  title?: string;
+}
 
 const FINDING_RE = /^(ERROR|WARN)\s+(?:строка (\d+)|текст):\s+\[([^\]]+)\]\s*(.*)$/;
 const SUMMARY_RE = /^итого:\s+(\d+)\s+errors,\s+(\d+)\s+warnings,\s+severity\s+(\d+)\s*->\s*(.+)$/;
@@ -16,10 +22,25 @@ function classifyVerdict(verdictText: string, severity: number): "clean" | "revi
   return "rewrite";
 }
 
+function countProseEmDashes(text: string): number {
+  const withoutCode = text.replace(/```[\s\S]*?```/g, " ");
+  const matches = withoutCode.match(/—/g);
+  return matches ? matches.length : 0;
+}
+
+function countProseWords(text: string): number {
+  const cleaned = text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, " ")
+    .replace(/<[^>]+>/g, " ")
+    .trim();
+  return cleaned ? cleaned.split(/\s+/).filter(Boolean).length : 0;
+}
+
 export class LinterService {
   constructor(private readonly settingsService: SettingsService) {}
 
-  async check(text: string): Promise<LintResult> {
+  async check(text: string, opts?: LintCheckOptions): Promise<LintResult> {
     const { lintScriptPath } = this.settingsService.getSettings();
     if (!lintScriptPath || !fs.existsSync(lintScriptPath)) {
       const err = new Error(`Скрипт линтера не найден: ${lintScriptPath}`) as Error & {
@@ -31,7 +52,7 @@ export class LinterService {
 
     const { stdout, stderr, exitCode } = await this.runPythonLint(lintScriptPath, text);
 
-    const findings: LintFinding[] = [];
+    let findings: LintFinding[] = [];
     let summaryMatched = false;
     let errors = 0;
     let warnings = 0;
@@ -67,15 +88,52 @@ export class LinterService {
       if (exitCode !== 0 && exitCode !== 1 && stderr.trim().length > 0) {
         throw new Error(`Ошибка запуска lint.py (код ${exitCode}): ${stderr.trim()}`);
       }
+    }
+
+    let rawOutput = stdout;
+
+    // Habr-specific deterministic compliance rules (official docs rev. 2026-07-08 + Sandbox)
+    if (opts?.platform === "habr") {
+      // On Habr, en-dash in numeric ranges (5–10) and moderate Russian em-dash are standard typography
+      // (habr.com/ru/docs/authors/typographics/). Only warn if em-dash density looks like LLM rhythm.
+      findings = findings.filter((f) => !f.rule.includes("длинное тире"));
+      const emDashes = countProseEmDashes(text);
+      const proseWords = countProseWords(text);
+      const maxAllowedDashes = Math.max(3, Math.ceil(proseWords / 300));
+      if (emDashes > maxAllowedDashes) {
+        findings.push({
+          kind: "WARN",
+          line: null,
+          rule: "habr-dash-rhythm",
+          context: `Слишком много длинных тире (${emDashes} шт. при норме до ${maxAllowedDashes}) — похоже на ритм нейросети; часть фраз лучше перестроить запятыми или точками.`,
+        });
+      }
+
+      const habrFindings = checkHabrCompliance(text, { title: opts.title });
+      findings.push(...habrFindings);
+
+      if (habrFindings.length > 0) {
+        const extraLines = habrFindings.map(
+          (f) => `${f.kind} ${f.line ? `строка ${f.line}` : "текст"}: [${f.rule}] ${f.context}`,
+        );
+        rawOutput = [stdout.trimEnd(), ...extraLines].filter(Boolean).join("\n");
+      }
+
+      summaryMatched = false;
+    }
+
+    if (!summaryMatched) {
       errors = findings.filter((f) => f.kind === "ERROR").length;
       warnings = findings.filter((f) => f.kind === "WARN").length;
       severity = errors * 3 + warnings;
       verdictText =
-        severity <= 3
-          ? "clean"
-          : severity <= 10
-            ? "review - посмотри warnings кластерами"
-            : "rewrite - слопа слишком много для точечных правок";
+        errors > 0
+          ? "rewrite - есть блокирующие нарушения"
+          : severity <= 3
+            ? "clean"
+            : severity <= 10
+              ? "review - посмотри warnings кластерами"
+              : "rewrite - слопа слишком много для точечных правок";
     }
 
     const verdict = classifyVerdict(verdictText, severity);
@@ -89,7 +147,7 @@ export class LinterService {
       verdictText,
       gatePassed,
       findings,
-      rawOutput: stdout,
+      rawOutput,
     };
   }
 

@@ -708,6 +708,54 @@ test.describe("Cutdeck Studio E2E (5-tab Conveyor Architecture)", () => {
     await expect(page.getByTestId("nav-reels")).toBeVisible();
   });
 
+  test("6c. Spontaneous Quick Reel (Без плана): hidden in Plan, visible in Reels, Overlays & Review tabs, Promote to Plan", async ({
+    page,
+  }) => {
+    // Create a spontaneous reel (inPlan: false) via API so we don't mutate real workspace files
+    const createRes = await page.request.post(`${BASE_URL}/api/plan/items`, {
+      data: {
+        title: "Спонтанный тест без плана",
+        type: "reel",
+        topicId: "ai-dev",
+        status: "filmed",
+        inPlan: false,
+      },
+    });
+    expect(createRes.ok()).toBe(true);
+    const created = (await createRes.json()) as { id: string };
+
+    // 1. Verify it is NOT shown in Plan
+    await page.goto(BASE_URL);
+    await expect(page.getByTestId("plan-page")).toBeVisible();
+    await expect(page.getByText("Спонтанный тест без плана")).toHaveCount(0);
+
+    // 2. Open Reels -> visible in left rail with "Без плана" badge + quick Video button
+    await page.getByTestId("nav-reels").click();
+    await expect(page.getByTestId("quick-reel-upload-btn")).toBeVisible();
+    const spontCard = page.getByTestId(`script-item-${created.id}`);
+    await expect(spontCard).toBeVisible();
+    await expect(page.getByTestId(`reel-spontaneous-badge-${created.id}`)).toBeVisible();
+
+    // 3. Clicking spontaneous reel opens Montage stage directly & shows "В план" button
+    await spontCard.click();
+    await expect(page.getByTestId("montage-page")).toBeVisible();
+    await expect(page.getByTestId("reel-promote-to-plan-btn")).toBeVisible();
+
+    // 4. Verify new AI Review & Screenshot Overlays tabs are accessible
+    await expect(page.getByTestId("right-tab-review")).toBeVisible();
+    await expect(page.getByTestId("right-tab-overlays")).toBeVisible();
+    await page.getByTestId("right-tab-review").click();
+    await expect(page.getByTestId("reel-review-panel")).toBeVisible();
+    await page.getByTestId("right-tab-overlays").click();
+    await expect(page.getByTestId("reel-overlays-panel")).toBeVisible();
+
+    // 5. Promote to Plan in 1 click -> badge disappears & card now appears in Plan
+    await page.getByTestId("reel-promote-to-plan-btn").click();
+    await expect(page.getByTestId("reel-promote-to-plan-btn")).toHaveCount(0);
+    await page.getByTestId("nav-plan").click();
+    await expect(page.getByText("Спонтанный тест без плана")).toBeVisible();
+  });
+
   test("7. Zero console errors, page errors, and unexpected HTTP 4xx/5xx across entire session", async () => {
     expect(consoleErrors, `Console errors: ${consoleErrors.join(" | ")}`).toEqual([]);
     expect(pageErrors, `Page errors: ${pageErrors.join(" | ")}`).toEqual([]);
