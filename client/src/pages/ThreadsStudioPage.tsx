@@ -40,6 +40,7 @@ import {
   Loader2,
   MessageCircle,
   MessageSquare,
+  Mic,
   Plus,
   Repeat2,
   RotateCcw,
@@ -107,6 +108,12 @@ const THREADS_QUICK_ACTIONS: QuickAction[] = [
 
 function countChars(text: string): number {
   return Array.from(text.trim()).length;
+}
+
+function formatSeconds(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
 }
 
 function splitThreadsText(
@@ -412,6 +419,25 @@ export function ThreadsStudioPage({
   const [replyGoalHint, setReplyGoalHint] = useState("");
   const [replySuggestions, setReplySuggestions] = useState<ThreadsReplySuggestion[]>([]);
   const [repliesJobId, setRepliesJobId] = useState<string | null>(null);
+
+  // Voice recording directly into Notes
+  const [recording, setRecording] = useState(false);
+  const [recSeconds, setRecSeconds] = useState(0);
+  const [transcribing, setTranscribing] = useState(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) {
+        window.clearInterval(timerRef.current);
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        mediaRecorderRef.current.stop();
+      }
+    };
+  }, []);
 
   const lastHandledJobRef = useRef<string | null>(null);
 
@@ -759,6 +785,82 @@ export function ThreadsStudioPage({
       await onRefreshJobs?.();
     } catch (err) {
       showNotice("err", err instanceof Error ? err.message : "Не удалось сгенерировать ответы");
+    }
+  };
+
+  const startVoice = async () => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      showNotice("err", "Запись с микрофона недоступна");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : MediaRecorder.isTypeSupported("audio/webm")
+          ? "audio/webm"
+          : "";
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+
+      chunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        if (timerRef.current) {
+          window.clearInterval(timerRef.current);
+          timerRef.current = null;
+        }
+        setRecording(false);
+        const blob = new Blob(chunksRef.current, {
+          type: recorder.mimeType || "audio/webm",
+        });
+        if (blob.size < 100) return;
+        setTranscribing(true);
+        try {
+          const res = await api.transcribeVoice(blob, "threads-idea.webm");
+          if (res.text.trim()) {
+            setNotes((prev) =>
+              prev.trim() ? `${prev.trim()}\n\n${res.text.trim()}` : res.text.trim(),
+            );
+            setDirty(true);
+            setIdeaOpen(true);
+            showNotice("ok", "Голос расшифрован в набросок");
+          }
+        } catch (err) {
+          showNotice(
+            "err",
+            err instanceof Error ? err.message : "Ошибка расшифровки",
+          );
+        } finally {
+          setTranscribing(false);
+        }
+      };
+
+      mediaRecorderRef.current = recorder;
+      setRecSeconds(0);
+      setRecording(true);
+      recorder.start();
+      timerRef.current = window.setInterval(() => {
+        setRecSeconds((s) => s + 1);
+      }, 1000);
+    } catch (err) {
+      showNotice(
+        "err",
+        err instanceof Error ? err.message : "Нет доступа к микрофону",
+      );
+    }
+  };
+
+  const stopVoice = () => {
+    if (
+      mediaRecorderRef.current &&
+      mediaRecorderRef.current.state !== "inactive"
+    ) {
+      mediaRecorderRef.current.stop();
     }
   };
 
@@ -1163,23 +1265,58 @@ export function ThreadsStudioPage({
                       )}
                       Набросок
                     </span>
-                    <button
-                      type="button"
-                      data-testid="threads-generate-btn"
-                      disabled={Boolean(activeItemJob)}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleRunPipeline();
-                      }}
-                      className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                    >
-                      {activeItemJob ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Sparkles className="h-3.5 w-3.5" />
-                      )}
-                      Собрать с ИИ
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="threads-voice-btn"
+                        disabled={transcribing}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (recording) stopVoice();
+                          else void startVoice();
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer disabled:opacity-50 ${
+                          recording
+                            ? "bg-rose-500/20 border-rose-500/45 text-rose-200"
+                            : "bg-[#131e33] hover:bg-[#1a2a47] border-[#243657] text-slate-200"
+                        }`}
+                      >
+                        {transcribing ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+                            Расшифровка...
+                          </>
+                        ) : recording ? (
+                          <>
+                            <Square className="h-3 w-3 fill-current" />
+                            Стоп {formatSeconds(recSeconds)}
+                          </>
+                        ) : (
+                          <>
+                            <Mic className="h-3.5 w-3.5 text-amber-400" />
+                            Голосом
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid="threads-generate-btn"
+                        disabled={Boolean(activeItemJob)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleRunPipeline();
+                        }}
+                        className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        {activeItemJob ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                        Собрать с ИИ
+                      </button>
+                    </div>
                   </div>
                   {ideaOpen && (
                     <div className="px-3.5 pb-3.5">

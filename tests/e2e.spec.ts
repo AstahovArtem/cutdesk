@@ -767,6 +767,7 @@ test.describe("Cutdeck Studio E2E (5-tab Conveyor Architecture)", () => {
     // Create a new Threads post
     await page.getByTestId("threads-new-btn").click();
     await expect(page.getByTestId("threads-title-input")).toBeVisible();
+    await expect(page.getByTestId("threads-voice-btn")).toBeVisible();
 
     await page.getByTestId("threads-title-input").fill("Тест комплаенса Threads");
     await page.getByTestId("threads-tag-input").fill("ИИ в разработке");
