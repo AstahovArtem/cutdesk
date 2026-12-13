@@ -2,12 +2,14 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   Activity,
   AlertCircle,
+  BarChart3,
   BookOpen,
   Bot,
   Brain,
   Check,
   CheckCircle2,
   Copy,
+  Download,
   FolderOpen,
   Languages,
   Loader2,
@@ -34,8 +36,10 @@ import type {
   StudioSettings,
   TelegramStatusResponse,
   TgPublishMode,
+  UiAnalyticsSummary,
 } from "@studio/shared";
 import { MEMORY_CATEGORY_LABELS } from "@studio/shared";
+import { flushUiAnalytics } from "../utils/uiAnalytics";
 
 interface StudioNativeBridge {
   isElectron?: boolean;
@@ -187,6 +191,12 @@ export function SettingsPage({ projectId, onSettingsChanged }: SettingsPageProps
   const [providerModels, setProviderModels] = useState<ProviderModelsResponse | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
   const [customModelMode, setCustomModelMode] = useState(false);
+
+  // Local UI Analytics
+  const [analyticsDays, setAnalyticsDays] = useState<7 | 30 | 0>(30);
+  const [uiAnalytics, setUiAnalytics] = useState<UiAnalyticsSummary | null>(null);
+  const [loadingAnalytics, setLoadingAnalytics] = useState(false);
+  const [clearingAnalytics, setClearingAnalytics] = useState(false);
   const [tgTesting, setTgTesting] = useState(false);
   const [tgTestMsg, setTgTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [mtPhone, setMtPhone] = useState("");
@@ -267,6 +277,41 @@ export function SettingsPage({ projectId, onSettingsChanged }: SettingsPageProps
       );
     } finally {
       setLoadingRuns(false);
+    }
+  };
+
+  const refreshUiAnalytics = useCallback(async (days: 7 | 30 | 0 = analyticsDays) => {
+    setLoadingAnalytics(true);
+    try {
+      flushUiAnalytics(false);
+      const data = await apiJson<UiAnalyticsSummary>(
+        `/api/analytics/summary?days=${days === 0 ? "all" : days}`
+      );
+      setUiAnalytics(data);
+    } catch {
+      // ignore
+    } finally {
+      setLoadingAnalytics(false);
+    }
+  }, [analyticsDays]);
+
+  useEffect(() => {
+    void refreshUiAnalytics(analyticsDays);
+  }, [analyticsDays, refreshUiAnalytics]);
+
+  const handleClearAnalytics = async () => {
+    setClearingAnalytics(true);
+    try {
+      await apiJson<{ deleted: number }>("/api/analytics/events", { method: "DELETE" });
+      await refreshUiAnalytics(analyticsDays);
+      showToast("info", "История аналитики очищена");
+    } catch (error) {
+      showToast(
+        "err",
+        `Не удалось очистить аналитику: ${error instanceof Error ? error.message : String(error)}`
+      );
+    } finally {
+      setClearingAnalytics(false);
     }
   };
 
@@ -2146,6 +2191,196 @@ export function SettingsPage({ projectId, onSettingsChanged }: SettingsPageProps
           </div>
         </section>
       </div>
+
+      {/* Local UI / UX Analytics */}
+      <section
+        data-testid="settings-ui-analytics"
+        className="rounded-2xl border border-[#263656] bg-[#131e33] p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <BarChart3 className="h-4 w-4 text-amber-400" />
+            <h2 className="text-sm font-semibold text-white">Аналитика UI</h2>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-lg border border-[#263656] bg-[#0f172a] p-0.5 text-xs">
+              {(
+                [
+                  { value: 7, label: "7 дней" },
+                  { value: 30, label: "30 дней" },
+                  { value: 0, label: "Всё время" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setAnalyticsDays(opt.value)}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                    analyticsDays === opt.value
+                      ? "bg-[#263656] text-white"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void refreshUiAnalytics(analyticsDays)}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#263656] bg-[#0f172a] px-2.5 py-1 text-xs text-slate-300 hover:text-white cursor-pointer"
+            >
+              <RefreshCw className={`h-3 w-3 ${loadingAnalytics ? "animate-spin" : ""}`} />
+              Обновить
+            </button>
+
+            <a
+              href={`/api/analytics/export?days=${analyticsDays === 0 ? "all" : analyticsDays}`}
+              download
+              className="inline-flex items-center gap-1 rounded-lg border border-[#263656] bg-[#0f172a] px-2.5 py-1 text-xs text-slate-300 hover:text-white"
+            >
+              <Download className="h-3 w-3" />
+              JSON
+            </a>
+
+            <button
+              type="button"
+              disabled={clearingAnalytics || !uiAnalytics || uiAnalytics.totalEvents === 0}
+              onClick={() => void handleClearAnalytics()}
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/20 disabled:opacity-40 cursor-pointer"
+            >
+              <Trash2 className="h-3 w-3" />
+              Очистить
+            </button>
+          </div>
+        </div>
+
+        {uiAnalytics && (
+          <>
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="rounded-xl border border-white/[0.06] bg-[#0f172a] px-3.5 py-2.5">
+                <div className="text-[11px] text-slate-400">Всего действий</div>
+                <div className="mt-0.5 text-lg font-semibold text-white">
+                  {uiAnalytics.totalEvents}
+                </div>
+              </div>
+              <div className="rounded-xl border border-white/[0.06] bg-[#0f172a] px-3.5 py-2.5">
+                <div className="text-[11px] text-slate-400">Кликов</div>
+                <div className="mt-0.5 text-lg font-semibold text-amber-300">
+                  {uiAnalytics.totalClicks}
+                </div>
+              </div>
+              <div className="rounded-xl border border-white/[0.06] bg-[#0f172a] px-3.5 py-2.5">
+                <div className="text-[11px] text-slate-400">Сессий</div>
+                <div className="mt-0.5 text-lg font-semibold text-slate-100">
+                  {uiAnalytics.sessionsCount}
+                </div>
+              </div>
+              <div className="rounded-xl border border-white/[0.06] bg-[#0f172a] px-3.5 py-2.5">
+                <div className="text-[11px] text-slate-400">Активных дней</div>
+                <div className="mt-0.5 text-lg font-semibold text-emerald-300">
+                  {uiAnalytics.activeDays}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              {/* Screen usage breakdown */}
+              <div className="rounded-xl border border-white/[0.06] bg-[#0f172a] p-4 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-200">Разделы</span>
+                  {uiAnalytics.unusedScreens.length > 0 && (
+                    <span className="text-[11px] text-slate-400">
+                      Не открывались: {uiAnalytics.unusedScreens.length}
+                    </span>
+                  )}
+                </div>
+
+                <div className="space-y-2">
+                  {uiAnalytics.byScreen.map((s) => (
+                    <div key={s.screen} className="space-y-1">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className={s.total === 0 ? "text-slate-500" : "text-slate-200"}>
+                          {s.label}
+                        </span>
+                        <span className="text-[11px] text-slate-400">
+                          {s.total === 0 ? (
+                            <span className="text-rose-400/80">не используется</span>
+                          ) : (
+                            `${s.visits} перех. · ${s.clicks} клик. (${s.sharePct}%)`
+                          )}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
+                        <div
+                          className={`h-full rounded-full ${
+                            s.total === 0 ? "bg-transparent" : "bg-amber-400"
+                          }`}
+                          style={{ width: `${Math.max(s.total > 0 ? 3 : 0, s.sharePct)}%` }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Top & Rare actions */}
+              <div className="rounded-xl border border-white/[0.06] bg-[#0f172a] p-4 space-y-3">
+                <span className="block text-xs font-semibold text-slate-200">
+                  Частые действия
+                </span>
+                {uiAnalytics.topTargets.length === 0 ? (
+                  <p className="text-xs text-slate-500">
+                    Пока нет кликов за выбранный период.
+                  </p>
+                ) : (
+                  <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+                    {uiAnalytics.topTargets.slice(0, 15).map((t) => (
+                      <div
+                        key={`${t.screen}-${t.target}-${t.eventType}`}
+                        className="flex items-center justify-between gap-2 rounded-lg bg-white/[0.03] px-2.5 py-1.5 text-xs"
+                      >
+                        <div className="min-w-0 flex items-center gap-2">
+                          <span className="shrink-0 rounded bg-[#1b2944] px-1.5 py-0.5 text-[10px] text-slate-400">
+                            {t.screen}
+                          </span>
+                          <span className="truncate text-slate-200" title={t.target}>
+                            {t.label}
+                          </span>
+                        </div>
+                        <span className="shrink-0 font-mono text-[11px] font-semibold text-amber-300">
+                          {t.count}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {uiAnalytics.rareTargets.length > 0 && (
+                  <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
+                    <span className="block text-[11px] font-semibold text-slate-400">
+                      Редко нажималось (1–2 раза)
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {uiAnalytics.rareTargets.slice(0, 12).map((t) => (
+                        <span
+                          key={`rare-${t.screen}-${t.target}`}
+                          title={`${t.screen}: ${t.target}`}
+                          className="rounded-md border border-white/[0.07] bg-white/[0.02] px-2 py-0.5 text-[10.5px] text-slate-400"
+                        >
+                          {t.label} ({t.count})
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </>
+        )}
+      </section>
     </div>
   );
 }

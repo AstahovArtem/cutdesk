@@ -1212,3 +1212,67 @@ export function inferFunnelStage(item: {
   if (item.role === "diary") return "trust";
   return "awareness";
 }
+
+// ============================================================================
+// Local UI / UX Analytics
+// ============================================================================
+
+export type UiEventType = "nav" | "click" | "shortcut";
+
+export interface UiEventInput {
+  sessionId: string;
+  eventType: UiEventType;
+  screen: string;
+  target: string;
+  label?: string;
+  meta?: Record<string, unknown>;
+  createdAt?: string;
+}
+
+export interface UiScreenUsage {
+  screen: string;
+  label: string;
+  visits: number;
+  clicks: number;
+  total: number;
+  sharePct: number;
+  lastUsedAt: string | null;
+}
+
+export interface UiTargetUsage {
+  screen: string;
+  target: string;
+  label: string;
+  eventType: UiEventType;
+  count: number;
+  lastUsedAt: string;
+}
+
+export interface UiDailyActivity {
+  day: string;
+  events: number;
+  clicks: number;
+}
+
+export interface UiAnalyticsSummary {
+  days: number;
+  totalEvents: number;
+  totalClicks: number;
+  totalNavs: number;
+  totalShortcuts: number;
+  sessionsCount: number;
+  activeDays: number;
+  byScreen: UiScreenUsage[];
+  unusedScreens: Array<{ screen: string; label: string }>;
+  topTargets: UiTargetUsage[];
+  rareTargets: UiTargetUsage[];
+  dailyActivity: UiDailyActivity[];
+  recentEvents: Array<{
+    id: number;
+    eventType: UiEventType;
+    screen: string;
+    target: string;
+    label: string;
+    createdAt: string;
+  }>;
+}

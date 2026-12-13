@@ -24,6 +24,7 @@ import { SettingsPage } from "./pages/SettingsPage";
 import { StrategyPage } from "./pages/StrategyPage";
 import { TgStudioPage } from "./pages/TgStudioPage";
 import { ThreadsStudioPage } from "./pages/ThreadsStudioPage";
+import { initUiAnalytics, trackScreenView } from "./utils/uiAnalytics";
 
 const ACTIVE_PROJECT_STORAGE_KEY = "cutdeck.activeProjectId";
 
@@ -180,6 +181,14 @@ export function App() {
       // ignore
     }
   }, [refreshPlan]);
+
+  useEffect(() => {
+    return initUiAnalytics();
+  }, []);
+
+  useEffect(() => {
+    trackScreenView(activeTab, activeTab === "reels" ? reelsStage : undefined);
+  }, [activeTab, reelsStage]);
 
   useEffect(() => {
     void refreshProjects();

@@ -254,6 +254,17 @@ CREATE TABLE IF NOT EXISTS scheduled_tg_posts (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS ui_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  screen TEXT NOT NULL,
+  target TEXT NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_content_items_topic_id ON content_items(topic_id);
 CREATE INDEX IF NOT EXISTS idx_chat_sessions_scope_item ON chat_sessions(scope, item_id);
 CREATE INDEX IF NOT EXISTS idx_chat_messages_session_id ON chat_messages(session_id);
@@ -267,6 +278,8 @@ CREATE INDEX IF NOT EXISTS idx_scheduled_tg_posts_status_at ON scheduled_tg_post
 CREATE INDEX IF NOT EXISTS idx_project_goals_project ON project_goals(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_campaigns_project ON campaigns(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_content_metrics_project ON content_metrics(project_id, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ui_events_created_at ON ui_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ui_events_screen_target ON ui_events(screen, target);
 `;
 
 export function initDatabase(dbPath?: string, workspaceRoot?: string): StudioDb {

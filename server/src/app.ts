@@ -5,6 +5,7 @@ import cors from "cors";
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { initDatabase, type StudioDb } from "./db/database.js";
 import { createAgentRouter } from "./routes/agent.js";
+import { createAnalyticsRouter } from "./routes/analytics.js";
 import { createArticlesRouter } from "./routes/articles.js";
 import { createInboxRouter } from "./routes/inbox.js";
 import { createLinterRouter } from "./routes/linter.js";
@@ -17,6 +18,7 @@ import { createSettingsRouter } from "./routes/settings.js";
 import { createTelegramRouter } from "./routes/telegram.js";
 import { BackgroundAgentManager } from "./services/agent/backgroundTasks.js";
 import { createAgentRegistry, type AgentRegistry } from "./services/agent/provider.js";
+import { AnalyticsService } from "./services/analyticsService.js";
 import { ArticleAssetService } from "./services/articleAssetService.js";
 import { ArticleIllustrationService } from "./services/articleIllustrationService.js";
 import { InboxService, type AgentRegistryLike } from "./services/inboxService.js";
@@ -116,6 +118,7 @@ export function createApp(options?: CreateAppOptions): StudioAppInstance {
     planService,
   );
   telegramService.startScheduler();
+  const analyticsService = new AnalyticsService(studioDb);
 
   const app = express();
 
@@ -164,6 +167,7 @@ export function createApp(options?: CreateAppOptions): StudioAppInstance {
     ),
   );
   app.use("/api/reels", createReelsRouter(reelService));
+  app.use("/api/analytics", createAnalyticsRouter(analyticsService));
 
   // Unmatched API endpoints always return JSON 404
   app.use("/api", (_req, res) => {

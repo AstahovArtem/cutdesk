@@ -2401,5 +2401,59 @@ describe("Cutdeck API Integration Tests", () => {
         });
       }
     });
+
+    it("Local UI analytics records batches, aggregates screens/targets, exports JSON, and clears", async () => {
+      const clearBefore = await api<{ deleted: number }>("/api/analytics/events", {
+        method: "DELETE",
+      });
+      assert.equal(clearBefore.status, 200);
+
+      const postRes = await api<{ inserted: number }>("/api/analytics/events", {
+        method: "POST",
+        body: JSON.stringify({
+          events: [
+            { sessionId: "s-1", eventType: "nav", screen: "reels", target: "screen:reels", label: "reels" },
+            { sessionId: "s-1", eventType: "click", screen: "reels", target: "compose-takes-btn", label: "Скомпоновать" },
+            { sessionId: "s-1", eventType: "click", screen: "reels", target: "compose-takes-btn", label: "Скомпоновать" },
+            { sessionId: "s-1", eventType: "click", screen: "reels", target: "compose-takes-btn", label: "Скомпоновать" },
+            { sessionId: "s-1", eventType: "click", screen: "plan", target: "btn:rare-filter", label: "Редкий фильтр" },
+            { sessionId: "s-1", eventType: "shortcut", screen: "plan", target: "shortcut:cmd+k", label: "Cmd+K" },
+          ],
+        }),
+      });
+      assert.equal(postRes.status, 201);
+      assert.equal(postRes.data.inserted, 6);
+
+      const summary = await api<{
+        totalEvents: number;
+        totalClicks: number;
+        totalNavs: number;
+        totalShortcuts: number;
+        sessionsCount: number;
+        unusedScreens: Array<{ screen: string }>;
+        topTargets: Array<{ target: string; count: number }>;
+        rareTargets: Array<{ target: string; count: number }>;
+      }>("/api/analytics/summary?days=30");
+      assert.equal(summary.status, 200);
+      assert.equal(summary.data.totalEvents, 6);
+      assert.equal(summary.data.totalClicks, 4);
+      assert.equal(summary.data.totalNavs, 1);
+      assert.equal(summary.data.totalShortcuts, 1);
+      assert.equal(summary.data.sessionsCount, 1);
+      assert.equal(summary.data.topTargets[0].target, "compose-takes-btn");
+      assert.equal(summary.data.topTargets[0].count, 3);
+      assert.ok(summary.data.rareTargets.some((t) => t.target === "btn:rare-filter"));
+      assert.ok(summary.data.unusedScreens.some((s) => s.screen === "strategy"));
+
+      const expRes = await fetch(`${baseUrl}/api/analytics/export?days=30`);
+      assert.equal(expRes.status, 200);
+      assert.ok((expRes.headers.get("content-type") ?? "").includes("application/json"));
+
+      const clearAfter = await api<{ deleted: number }>("/api/analytics/events", {
+        method: "DELETE",
+      });
+      assert.equal(clearAfter.status, 200);
+      assert.equal(clearAfter.data.deleted, 6);
+    });
   });
 });
