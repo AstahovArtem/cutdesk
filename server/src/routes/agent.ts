@@ -16,6 +16,9 @@ import type {
   ReelFormat,
   ReelGoal,
   TgPostRole,
+  ThreadsFormat,
+  ThreadsGoal,
+  ThreadsReplySuggestion,
 } from "@studio/shared";
 import type { StudioDb } from "../db/database.js";
 import type { ArticleAssetService } from "../services/articleAssetService.js";
@@ -32,12 +35,15 @@ import {
   buildChatPrompt,
   buildScriptPrompt,
   buildTgPrompt,
+  buildThreadsPrompt,
+  buildThreadsRepliesPrompt,
 } from "../services/agent/prompts.js";
 import type { AgentRegistry } from "../services/agent/provider.js";
 
 const VALID_SCOPES = new Set<ChatScope>([
   "inbox",
   "tg",
+  "threads",
   "script",
   "montage",
   "plan",
@@ -1344,7 +1350,7 @@ export function createAgentRouter(
     },
   );
 
-  // 1-Click Cross-Platform Repurpose: TG Post <-> Reel Script (with Instagram 60/30/10 funnel goal!)
+  // 1-Click Cross-Platform Repurpose: TG Post <-> Reel Script <-> Threads
   router.post(
     "/repurpose",
     async (req: Request, res: Response, next: NextFunction) => {
@@ -1353,6 +1359,8 @@ export function createAgentRouter(
           itemId?: unknown;
           targetType?: unknown;
           reelGoal?: unknown;
+          threadsGoal?: unknown;
+          threadsFormat?: unknown;
         };
 
         const itemId =
@@ -1363,8 +1371,10 @@ export function createAgentRouter(
           return;
         }
 
-        const targetType: "tg" | "reel" =
-          body.targetType === "tg" || body.targetType === "reel"
+        const targetType: "tg" | "reel" | "threads" =
+          body.targetType === "tg" ||
+          body.targetType === "reel" ||
+          body.targetType === "threads"
             ? body.targetType
             : source.type === "tg"
               ? "reel"
@@ -1376,6 +1386,21 @@ export function createAgentRouter(
             ? (body.reelGoal as ReelGoal)
             : "reach";
 
+        const targetThreadsGoal: ThreadsGoal =
+          body.threadsGoal === "reach" ||
+          body.threadsGoal === "trust" ||
+          body.threadsGoal === "convert"
+            ? body.threadsGoal
+            : "reach";
+
+        const targetThreadsFormat: ThreadsFormat =
+          typeof body.threadsFormat === "string" &&
+          ["single", "chain", "take", "question", "build_in_public", "long_note"].includes(
+            body.threadsFormat,
+          )
+            ? (body.threadsFormat as ThreadsFormat)
+            : "chain";
+
         const sourceMaterial = [source.body, source.notes]
           .filter((s) => s.trim().length > 0)
           .join("\n\n");
@@ -1386,6 +1411,7 @@ export function createAgentRouter(
 
         // Create linked target card immediately so the user sees it right away
         const created = planService.createItem({
+          projectId: source.projectId,
           topicId: source.topicId,
           type: targetType,
           title: source.title,
@@ -1398,6 +1424,8 @@ export function createAgentRouter(
                 ? "kitchen"
                 : "story"
               : null,
+          threadsGoal: targetType === "threads" ? targetThreadsGoal : null,
+          threadsFormat: targetType === "threads" ? targetThreadsFormat : null,
           series: source.series || "",
           notes: `Ветка из: ${source.title}\n\n${sourceMaterial.slice(0, 1500)}`,
           body: "",
@@ -1415,11 +1443,15 @@ export function createAgentRouter(
           label:
             targetType === "reel"
               ? `Рилс (${targetReelGoal === "reach" ? "Охват" : targetReelGoal === "trust" ? "Доверие" : "Продукт"}): ${source.title}`
-              : `Пост из рилса: ${source.title}`,
+              : targetType === "threads"
+                ? `Threads: ${source.title}`
+                : `Пост в ТГ: ${source.title}`,
           stage:
             targetType === "reel"
               ? "Выбираю сильный угол и собираю Reels..."
-              : "Адаптирую рилс в пост Telegram...",
+              : targetType === "threads"
+                ? "Переупаковываю в нативный формат Threads..."
+                : "Адаптирую в пост Telegram...",
         });
         backgroundManager.updateJob(internal.job.id, {
           progress: 25,
@@ -1428,8 +1460,98 @@ export function createAgentRouter(
 
         void (async () => {
           try {
-            const docs = buildScopedDocs(source.projectId, source.id, targetType === "reel" ? "script" : "tg");
-            if (targetType === "reel") {
+            const docs = buildScopedDocs(
+              source.projectId,
+              source.id,
+              targetType === "reel" ? "script" : targetType === "threads" ? "threads" : "tg",
+            );
+            if (targetType === "threads") {
+              const prompt = buildThreadsPrompt(
+                "draft_threads",
+                [
+                  "ВАЖНО: НЕ вызывай инструменты и НЕ читай файлы. Верни СТРОГО валидный JSON без пояснений до и после.",
+                  "ЗАПРЕЩЕНО делать слепой копипаст из исходного материала (Адам Моссери и алгоритм Meta пессимизируют копипасту).",
+                  "Возьми самую острую, живую мысль или эпизод из исходного материала и переупакуй её в НАТИВНЫЙ разговорный формат Threads.",
+                  targetThreadsFormat === "chain"
+                    ? "Собери цепочку из 3–5 коротких постов, разделённых строкой `---`. КАЖДЫЙ пост строго ≤ 470 символов! Пост 1 — сильный Truncation Hook, без «тред 👇»."
+                    : "Собери 1 сильный короткий пост строго ≤ 470 символов с мощной первой строкой и короткими мобильными абзацами.",
+                  "Без Engagement Bait («напиши +/ДА»), без длинных тире, без хэштегов внутри текста, без рекламы в лоб.",
+                  `Формат JSON: {"title":"короткое живое название (3-6 слов)","body":"готовый текст поста или цепочки через \\n---\\n","topicTag":"1 короткий тег темы до 35 символов без #","firstReply":"короткий 1-й комментарий-продолжение или мягкий мост до 380 символов (или пустая строка для Охвата)"}`,
+                  "",
+                  "Исходный материал:",
+                  sourceMaterial.slice(0, 3500),
+                ].join("\n"),
+                {
+                  title: source.title,
+                  threadsGoal: targetThreadsGoal,
+                  threadsFormat: targetThreadsFormat,
+                },
+                docs,
+              );
+              const resText = await agentRegistry.runText("threads", prompt, {
+                signal: internal.abortController.signal,
+                isolateWorkspace: true,
+                effort: "medium",
+              });
+              if (internal.abortController.signal.aborted) return;
+
+              const raw = stripWrappingFences(resText.text);
+              let postBody = raw;
+              let newTitle = created.title;
+              let topicTag = "";
+              let firstReply = "";
+              const a = raw.indexOf("{");
+              const b = raw.lastIndexOf("}");
+              if (a !== -1 && b > a) {
+                try {
+                  const p = JSON.parse(raw.slice(a, b + 1)) as Record<string, unknown>;
+                  if (typeof p.body === "string" && p.body.trim()) {
+                    postBody = p.body.trim().replace(/\\n/g, "\n");
+                  }
+                  if (typeof p.title === "string" && p.title.trim()) {
+                    newTitle = p.title.trim();
+                  }
+                  if (typeof p.topicTag === "string" && p.topicTag.trim()) {
+                    topicTag = p.topicTag.trim().replace(/^#+/, "").slice(0, 50);
+                  }
+                  if (typeof p.firstReply === "string") {
+                    firstReply = p.firstReply.trim().replace(/\\n/g, "\n");
+                  }
+                } catch {
+                  // keep raw
+                }
+              }
+
+              const lintResult = linterService
+                ? await linterService.check(postBody, {
+                    platform: "threads",
+                    threadsGoal: targetThreadsGoal,
+                    threadsFormat: targetThreadsFormat,
+                    threadsTopicTag: topicTag,
+                    threadsReply: firstReply,
+                  })
+                : null;
+              planService.updateItem(created.id, {
+                title: newTitle,
+                body: postBody,
+                threadsGoal: targetThreadsGoal,
+                threadsFormat: targetThreadsFormat,
+                threadsTopicTag: topicTag,
+                threadsReply: firstReply,
+              });
+              planService.saveVersion(created.id, "Переупаковка в Threads", postBody);
+              backgroundManager.updateJob(internal.job.id, {
+                status: "success",
+                stage: "Готово",
+                progress: 100,
+                resultItemId: created.id,
+                resultText: postBody,
+                threadsTopicTag: topicTag,
+                threadsReply: firstReply,
+                lintResult,
+                finishedAt: new Date().toISOString(),
+              });
+            } else if (targetType === "reel") {
               const goalLine =
                 targetReelGoal === "reach"
                   ? "РОЛЬ В ВОРОНКЕ: ОХВАТ И ПОДПИСКИ (25–38 сек, 60–90 слов). Ноль продаж, 100% жиза/конфликт/история, понятная незнакомцу. В caption добавь сериальный хвост «Все серии в профиле»."
@@ -1652,7 +1774,7 @@ export function createAgentRouter(
 
       if (!scope || !VALID_SCOPES.has(scope)) {
         res.status(400).json({
-          error: "Поле scope обязательно (inbox | tg | script | montage | plan | article | strategy)",
+          error: "Поле scope обязательно (inbox | tg | threads | script | montage | plan | article | strategy)",
         });
         return;
       }
@@ -1798,6 +1920,10 @@ export function createAgentRouter(
               date: item.date,
               body: item.body,
               notes: item.notes,
+              threadsGoal: item.threadsGoal,
+              threadsFormat: item.threadsFormat,
+              threadsTopicTag: item.threadsTopicTag,
+              threadsReply: item.threadsReply,
               hookTitle: item.hookTitle,
               cheatSheet: item.cheatSheet,
               reelDir: item.reelDir,
@@ -1837,6 +1963,8 @@ export function createAgentRouter(
           action === "script_assemble"
         ) {
           prompt = buildScriptPrompt(action, content, mergedItemContext, docs);
+        } else if (scope === "threads" || action === "draft_threads") {
+          prompt = buildThreadsPrompt(action, content, mergedItemContext, docs);
         } else if (
           scope === "tg" ||
           action === "draft_tg" ||
@@ -2895,6 +3023,696 @@ export function createAgentRouter(
             backgroundManager.updateJob(internal.job.id, {
               status: "error",
               stage: "Ошибка генерации иллюстраций",
+              error: msg,
+              finishedAt: new Date().toISOString(),
+            });
+          }
+        })();
+
+        res.json({ job: { ...internal.job } });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  // ==================== THREADS PIPELINE, HOOKS, REFINE & REPLY-FIRST ====================
+
+  // 3-step background pipeline for Threads: Draft (+ Topic Tag + Self-Reply) -> Compliance & Lint -> Auto-Humanize -> Save
+  router.post(
+    "/threads-pipeline",
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const body = (req.body ?? {}) as {
+          itemId?: unknown;
+          ideaText?: unknown;
+          title?: unknown;
+          threadsGoal?: unknown;
+          threadsFormat?: unknown;
+          threadsTopicTag?: unknown;
+        };
+
+        const itemId =
+          typeof body.itemId === "string" ? body.itemId.trim() : "";
+        if (!itemId) {
+          res.status(400).json({ error: "Поле itemId обязательно" });
+          return;
+        }
+
+        const item = planService.getItem(itemId);
+        if (!item) {
+          res.status(404).json({ error: "Карточка Threads не найдена" });
+          return;
+        }
+
+        const ideaText =
+          typeof body.ideaText === "string" && body.ideaText.trim()
+            ? body.ideaText.trim()
+            : item.notes.trim() || item.body.trim();
+        if (!ideaText) {
+          res.status(400).json({
+            error: "Сначала напишите идею или набросок",
+          });
+          return;
+        }
+
+        const nextTitle =
+          typeof body.title === "string" && body.title.trim()
+            ? body.title.trim()
+            : item.title;
+        const nextGoal: ThreadsGoal =
+          body.threadsGoal === "reach" ||
+          body.threadsGoal === "trust" ||
+          body.threadsGoal === "convert"
+            ? body.threadsGoal
+            : item.threadsGoal ?? "reach";
+        const validFormats = new Set<ThreadsFormat>([
+          "single",
+          "chain",
+          "take",
+          "question",
+          "build_in_public",
+          "long_note",
+        ]);
+        const nextFormat: ThreadsFormat =
+          typeof body.threadsFormat === "string" &&
+          validFormats.has(body.threadsFormat as ThreadsFormat)
+            ? (body.threadsFormat as ThreadsFormat)
+            : item.threadsFormat ?? "single";
+        const existingTag =
+          typeof body.threadsTopicTag === "string"
+            ? body.threadsTopicTag.trim().replace(/^#+/, "").slice(0, 50)
+            : (item.threadsTopicTag ?? "");
+
+        planService.updateItem(itemId, {
+          title: nextTitle,
+          threadsGoal: nextGoal,
+          threadsFormat: nextFormat,
+          threadsTopicTag: existingTag,
+          notes: ideaText,
+        });
+
+        const internal = backgroundManager.createJob({
+          kind: "threads_pipeline",
+          itemId,
+          label: `Threads: ${nextTitle}`,
+          stage: "Шаг 1/3 · Пишу нативный пост для Threads...",
+        });
+        backgroundManager.updateJob(internal.job.id, { progress: 15 });
+
+        void (async () => {
+          try {
+            const docs = buildScopedDocs(item.projectId, itemId, "threads");
+            const pipeCfg = settingsService.getPipelineConfig();
+
+            const draftInstruction = [
+              "ВАЖНО: НЕ вызывай инструменты и НЕ читай файлы — весь контекст уже дан в этом промпте.",
+              "Собери готовый материал для Meta Threads по наброску автора, опираясь на официальные правила Meta и стратегии топ-профессионалов (Adam Mosseri, Buffer, Justin Welsh, Matt Navarra, Build in Public 2.0).",
+              nextFormat === "chain"
+                ? "Формат: цепочка из 3–6 постов, разделённых строкой `---`. КАЖДЫЙ пост в цепочке строго ≤ 470 символов!"
+                : nextFormat === "long_note"
+                  ? "Формат: короткий пост-подводка (строго ≤ 440 символов) + строка `===` + текстовое вложение (1200–4500 символов)."
+                  : "Формат: одиночный пост строго ≤ 470 символов (с запасом до официального лимита 500).",
+              nextGoal === "convert"
+                ? "Цель ПРОДУКТ / МОСТ В ТГ: основной пост остаётся полезным и живым (без рекламы в лоб и без внешней ссылки в 1-м посте!), а в поле `firstReply` напиши мягкий 1-й комментарий (до 380 символов) с переходом в Telegram-канал или к продукту."
+                : nextGoal === "trust"
+                  ? "Цель ДОВЕРИЕ (Build in Public 2.0): честная цифра, решение, инсайт или факап. В `firstReply` можешь добавить короткое дополнение/деталь для разогрева ветки (или оставь пустым)."
+                  : "Цель ОХВАТ И ДИСКУССИЯ: 0% рекламы и ссылок! Напиши так, чтобы незнакомцу в ленте For You захотелось ответить. В `firstReply` оставь короткий живой доп-вопрос/мысль или пустую строку.",
+              "ОБЯЗАТЕЛЬНО: без Engagement Bait («напиши +/ДА»), без гирлянд #хэштегов, без длинных тире (—), без «не просто X, а Y» и правила трёх. Факты не выдумывай — пробелы помечай [уточнить: ...].",
+              pipeCfg.threadsExtraPrompt?.trim()
+                ? `Дополнительные указания автора:\n${pipeCfg.threadsExtraPrompt.trim()}`
+                : "",
+              "Верни СТРОГО валидный JSON-объект без пояснений до и после:",
+              `{"body":"текст поста (или цепочка через \\n---\\n)","topicTag":"1 релевантный тег темы (1-3 слова, до 35 симв., без #)","firstReply":"1-й комментарий автора (self-reply) до 400 символов или пустая строка"}`,
+            ]
+              .filter(Boolean)
+              .join("\n");
+
+            const draftPrompt = buildThreadsPrompt(
+              "draft_threads",
+              draftInstruction,
+              {
+                title: nextTitle,
+                threadsGoal: nextGoal,
+                threadsFormat: nextFormat,
+                threadsTopicTag: existingTag,
+                notes: ideaText,
+              },
+              docs,
+            );
+
+            const draftRes = await agentRegistry.streamTurn(
+              "threads",
+              draftPrompt,
+              (ev) => {
+                if (ev.type === "delta" && ev.text) {
+                  backgroundManager.emitStreamEvent(internal.job.id, ev);
+                }
+              },
+              {
+                signal: internal.abortController.signal,
+                isolateWorkspace: true,
+                effort: "medium",
+              },
+            );
+
+            if (internal.abortController.signal.aborted) return;
+
+            const rawOut = stripWrappingFences(draftRes.text);
+            let finalBody = rawOut;
+            let finalTag = existingTag;
+            let finalReply = item.threadsReply ?? "";
+
+            const firstBrace = rawOut.indexOf("{");
+            const lastBrace = rawOut.lastIndexOf("}");
+            if (firstBrace !== -1 && lastBrace > firstBrace) {
+              try {
+                const parsed = JSON.parse(
+                  rawOut.slice(firstBrace, lastBrace + 1),
+                ) as Record<string, unknown>;
+                if (typeof parsed.body === "string" && parsed.body.trim()) {
+                  finalBody = parsed.body.trim().replace(/\\n/g, "\n");
+                }
+                if (
+                  !existingTag &&
+                  typeof parsed.topicTag === "string" &&
+                  parsed.topicTag.trim()
+                ) {
+                  finalTag = parsed.topicTag.trim().replace(/^#+/, "").slice(0, 50);
+                }
+                if (typeof parsed.firstReply === "string") {
+                  finalReply = parsed.firstReply.trim().replace(/\\n/g, "\n");
+                }
+              } catch {
+                // fallback to raw text
+              }
+            }
+
+            if (!finalBody.trim()) {
+              throw new Error("ИИ вернул пустой текст для Threads");
+            }
+
+            let lintResult = null;
+            if (linterService) {
+              backgroundManager.updateJob(internal.job.id, {
+                stage: "Шаг 2/3 · Проверяю правила Threads и стиль...",
+                progress: 55,
+              });
+              lintResult = await linterService.check(finalBody, {
+                platform: "threads",
+                threadsGoal: nextGoal,
+                threadsFormat: nextFormat,
+                threadsTopicTag: finalTag,
+                threadsReply: finalReply,
+              });
+
+              const shouldFix =
+                pipeCfg.threadsAutoHumanize !== false &&
+                (!lintResult.gatePassed || lintResult.verdict !== "clean");
+
+              if (shouldFix) {
+                backgroundManager.updateJob(internal.job.id, {
+                  stage: `Шаг 3/3 · Чищу нарушения (${lintResult.errors} err, ${lintResult.warnings} warn)...`,
+                  progress: 78,
+                });
+                const findingsText = lintResult.findings
+                  .slice(0, 14)
+                  .map(
+                    (f) =>
+                      `- [${f.kind}] ${f.rule}${f.line ? ` (стр. ${f.line})` : ""}: ${f.context}`,
+                  )
+                  .join("\n");
+
+                const fixPrompt = buildThreadsPrompt(
+                  "humanize",
+                  [
+                    "ВАЖНО: НЕ вызывай инструменты и НЕ читай файлы.",
+                    "Исправь ВСЕ замечания проверки стиля и правил Threads ниже.",
+                    "Критично: каждый пост (разделённый `---`) обязан уложиться строго в ≤ 480 символов! Убери engagement bait, лишние хэштеги, длинные тире и ИИ-штампы. Сохрани все реальные факты, разделители `---` (или `===`) и живой разговорный голос автора.",
+                    "Верни ТОЛЬКО исправленный чистый текст поста/цепочки (без JSON и без ```).",
+                    "",
+                    "Замечания проверки:",
+                    findingsText,
+                    "",
+                    "Текст для правки:",
+                    finalBody,
+                  ].join("\n"),
+                  {
+                    title: nextTitle,
+                    threadsGoal: nextGoal,
+                    threadsFormat: nextFormat,
+                    threadsTopicTag: finalTag,
+                  },
+                  docs,
+                );
+
+                const fixedRes = await agentRegistry.runText("threads", fixPrompt, {
+                  signal: internal.abortController.signal,
+                  isolateWorkspace: true,
+                  effort: "medium",
+                });
+                if (internal.abortController.signal.aborted) return;
+
+                const cleaned = stripWrappingFences(fixedRes.text);
+                if (cleaned) {
+                  finalBody = cleaned;
+                  lintResult = await linterService.check(finalBody, {
+                    platform: "threads",
+                    threadsGoal: nextGoal,
+                    threadsFormat: nextFormat,
+                    threadsTopicTag: finalTag,
+                    threadsReply: finalReply,
+                  });
+                }
+              }
+            }
+
+            if (internal.abortController.signal.aborted) return;
+
+            const currentItem = planService.getItem(itemId);
+            if (currentItem?.body.trim()) {
+              planService.saveVersion(itemId, "До сборки", currentItem.body);
+            }
+            const nextStatus =
+              currentItem && currentItem.status === "idea"
+                ? "draft"
+                : currentItem?.status;
+            planService.updateItem(itemId, {
+              body: finalBody,
+              threadsGoal: nextGoal,
+              threadsFormat: nextFormat,
+              threadsTopicTag: finalTag,
+              threadsReply: finalReply,
+              ...(nextStatus ? { status: nextStatus } : {}),
+            });
+            planService.saveVersion(itemId, "Сборка Threads", finalBody);
+
+            backgroundManager.updateJob(internal.job.id, {
+              status: "success",
+              stage: "Готово",
+              progress: 100,
+              resultText: finalBody,
+              threadsTopicTag: finalTag,
+              threadsReply: finalReply,
+              lintResult,
+              finishedAt: new Date().toISOString(),
+            });
+          } catch (err) {
+            if (internal.abortController.signal.aborted) return;
+            const msg = err instanceof Error ? err.message : String(err);
+            backgroundManager.updateJob(internal.job.id, {
+              status: "error",
+              stage: "Ошибка",
+              error: msg,
+              finishedAt: new Date().toISOString(),
+            });
+          }
+        })();
+
+        res.json({ job: { ...internal.job } });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  // 3 Truncation Hooks for Threads feed
+  router.post(
+    "/threads-hooks",
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const body = (req.body ?? {}) as {
+          itemId?: unknown;
+          sourceText?: unknown;
+        };
+        const itemId =
+          typeof body.itemId === "string" ? body.itemId.trim() : "";
+        const item = itemId ? planService.getItem(itemId) : null;
+        if (!item) {
+          res.status(404).json({ error: "Карточка Threads не найдена" });
+          return;
+        }
+        const sourceText =
+          typeof body.sourceText === "string" && body.sourceText.trim()
+            ? body.sourceText.trim()
+            : item.body.trim() || item.notes.trim();
+        if (!sourceText) {
+          res.status(400).json({ error: "Сначала добавьте набросок или текст поста" });
+          return;
+        }
+
+        const internal = backgroundManager.createJob({
+          kind: "threads_hooks",
+          itemId,
+          label: `3 первых строки Threads: ${item.title}`,
+          stage: "Придумываю 3 захода до обрезки ленты...",
+        });
+        backgroundManager.updateJob(internal.job.id, { progress: 25 });
+
+        void (async () => {
+          try {
+            const docs = buildScopedDocs(item.projectId, itemId, "threads");
+            const prompt = buildThreadsPrompt(
+              "chat",
+              [
+                "ВАЖНО: НЕ вызывай инструменты и НЕ читай файлы. Верни СТРОГО валидный JSON-массив из 3 объектов.",
+                "Придумай ровно 3 разноплановых первых строки (Truncation Hook для ленты Threads, каждая 50–130 символов — чтобы цепляла до кнопки «Ещё»).",
+                "Углы: 1) Конкретная цифра/факт из практики; 2) Конструктивный контраст / спорная мысль; 3) Живой эпизод или вопрос в лоб.",
+                "Без кликбейта, без «Привет друзья», без engagement bait, без длинных тире и без «не просто X, а Y».",
+                `Формат ответа: [{"angle":"Цифра/факт","hook":"готовая 1-я строка (1-2 коротких предложения)","why":"почему остановит скролл и вызовет ответы"}]`,
+                "",
+                "Материал поста:",
+                sourceText,
+              ].join("\n"),
+              {
+                title: item.title,
+                threadsGoal: item.threadsGoal,
+                threadsFormat: item.threadsFormat,
+              },
+              docs,
+            );
+
+            const resText = await agentRegistry.runText("threads", prompt, {
+              signal: internal.abortController.signal,
+              isolateWorkspace: true,
+              effort: "low",
+            });
+            if (internal.abortController.signal.aborted) return;
+
+            const raw = stripWrappingFences(resText.text);
+            let hooks: HookVariant[] = [];
+            const firstBracket = raw.indexOf("[");
+            const lastBracket = raw.lastIndexOf("]");
+            if (firstBracket !== -1 && lastBracket > firstBracket) {
+              try {
+                const parsed = JSON.parse(raw.slice(firstBracket, lastBracket + 1));
+                if (Array.isArray(parsed)) {
+                  hooks = parsed
+                    .filter((x) => x && typeof x.hook === "string" && x.hook.trim())
+                    .slice(0, 3)
+                    .map((x, idx) => ({
+                      angle:
+                        typeof x.angle === "string" && x.angle.trim()
+                          ? x.angle.trim()
+                          : `Вариант ${idx + 1}`,
+                      hook: String(x.hook).trim(),
+                      why: typeof x.why === "string" ? x.why.trim() : "",
+                    }));
+                }
+              } catch {
+                // fallback below
+              }
+            }
+            if (hooks.length === 0) {
+              hooks = [{ angle: "Вариант 1", hook: raw.slice(0, 220), why: "" }];
+            }
+
+            backgroundManager.updateJob(internal.job.id, {
+              status: "success",
+              stage: "Готово",
+              progress: 100,
+              hooks,
+              finishedAt: new Date().toISOString(),
+            });
+          } catch (err) {
+            if (internal.abortController.signal.aborted) return;
+            const msg = err instanceof Error ? err.message : String(err);
+            backgroundManager.updateJob(internal.job.id, {
+              status: "error",
+              stage: "Ошибка",
+              error: msg,
+              finishedAt: new Date().toISOString(),
+            });
+          }
+        })();
+
+        res.json({ job: { ...internal.job } });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  // Inline Quick Refine for Threads (shorten <=500, split chain, livelier, discussion, less promo, clarify, custom)
+  router.post(
+    "/threads-refine",
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const body = (req.body ?? {}) as {
+          itemId?: unknown;
+          currentBody?: unknown;
+          mode?: unknown;
+          instruction?: unknown;
+          answers?: unknown;
+        };
+
+        const itemId =
+          typeof body.itemId === "string" ? body.itemId.trim() : "";
+        const item = itemId ? planService.getItem(itemId) : null;
+        if (!item) {
+          res.status(404).json({ error: "Карточка Threads не найдена" });
+          return;
+        }
+
+        const currentBody =
+          typeof body.currentBody === "string" ? body.currentBody.trim() : item.body.trim();
+        if (!currentBody) {
+          res.status(400).json({ error: "Сначала соберите или напишите текст поста" });
+          return;
+        }
+
+        const mode = typeof body.mode === "string" ? body.mode : "custom";
+        const customInstruction =
+          typeof body.instruction === "string" ? body.instruction.trim() : "";
+        const answers =
+          body.answers && typeof body.answers === "object" && !Array.isArray(body.answers)
+            ? (body.answers as Record<string, string>)
+            : null;
+
+        let taskLabel = "Правка Threads";
+        let taskPrompt = customInstruction || "Улучши текст поста для Threads в живом стиле автора.";
+        let nextFormat = item.threadsFormat ?? "single";
+
+        if (mode === "shorten") {
+          taskLabel = "Уложить в 500 симв.";
+          taskPrompt =
+            "Ужми текст так, чтобы КАЖДЫЙ пост (или каждый блок между `---`) был строго ≤ 460 символов (лимит Meta 500), сохранив ударную первую строку и все факты.";
+        } else if (mode === "to_chain") {
+          taskLabel = "Разбить в цепочку";
+          nextFormat = "chain";
+          taskPrompt =
+            "Разбей этот текст на нативную цепочку Threads из 3–5 постов, разделённых строкой `---`. КАЖДЫЙ пост строго ≤ 470 символов. Пост 1 — сильный крючок (без «тред 👇»), дальше по 1 мысли/детали в пост, в финале — живая точка или конкретный вопрос коллегам.";
+        } else if (mode === "livelier") {
+          taskLabel = "Живее";
+          taskPrompt =
+            "Очисти текст от канцелярита, длинных тире, ИИ-штампов и engagement bait. Сделай живее и разговорнее, как живую реплику в Threads, строго ≤ 480 символов на каждый пост.";
+        } else if (mode === "discussion") {
+          taskLabel = "Больше дискуссии";
+          taskPrompt =
+            "Перестрой пост так, чтобы он сильнее провоцировал содержательные ответы в комментариях (принцип Моссери): острее сформулируй позицию/дилемму и закончи одним конкретным рабочим вопросом по делу (без дежурного «а что думаете вы?»). Строго ≤ 480 символов на пост.";
+        } else if (mode === "less_promo") {
+          taskLabel = "Убрать рекламность";
+          taskPrompt =
+            "Убери любую лобовую рекламность, продающие формулировки и внешние ссылки из текста. Перепиши как честный опыт Build in Public 2.0 (история, цифра или компромисс), чтобы пост набирал органику в For You. Строго ≤ 480 символов на пост.";
+        } else if (mode === "clarify" && answers) {
+          taskLabel = "Закрыть уточнения";
+          const pairs = Object.entries(answers)
+            .filter(([, v]) => typeof v === "string" && v.trim().length > 0)
+            .map(([q, a]) => `- Вопрос «${q}» -> Факт от автора: ${a.trim()}`)
+            .join("\n");
+          taskPrompt = `Органично вшей факты от автора вместо всех соответствующих меток [уточнить: ...], не ломая ритм и лимит 500 символов на пост:\n${pairs}`;
+        }
+
+        const internal = backgroundManager.createJob({
+          kind: "threads_refine",
+          itemId,
+          label: `${taskLabel}: ${item.title}`,
+          stage: `${taskLabel}...`,
+        });
+        backgroundManager.updateJob(internal.job.id, { progress: 20 });
+
+        void (async () => {
+          try {
+            const docs = buildScopedDocs(item.projectId, itemId, "threads");
+            const prompt = buildThreadsPrompt(
+              mode === "livelier" ? "humanize" : "chat",
+              [
+                "ВАЖНО: НЕ вызывай инструменты и НЕ читай файлы.",
+                taskPrompt,
+                "Верни ТОЛЬКО итоговый чистый текст поста/цепочки (без пояснений «Вот правка:» и без ```). Если это цепочка — сохраняй разделитель `---` на отдельной строке.",
+                "",
+                "Текущий текст:",
+                currentBody,
+              ].join("\n"),
+              {
+                title: item.title,
+                threadsGoal: item.threadsGoal,
+                threadsFormat: nextFormat,
+                threadsTopicTag: item.threadsTopicTag,
+              },
+              docs,
+            );
+
+            const resText = await agentRegistry.streamTurn(
+              "threads",
+              prompt,
+              (ev) => {
+                if (ev.type === "delta" && ev.text) {
+                  backgroundManager.emitStreamEvent(internal.job.id, ev);
+                }
+              },
+              {
+                signal: internal.abortController.signal,
+                isolateWorkspace: true,
+                effort: "medium",
+              },
+            );
+            if (internal.abortController.signal.aborted) return;
+
+            const updatedBody = stripWrappingFences(resText.text);
+            if (!updatedBody) throw new Error("ИИ вернул пустой ответ");
+
+            let lintResult = null;
+            if (linterService) {
+              backgroundManager.updateJob(internal.job.id, {
+                stage: "Проверяю правила Threads...",
+                progress: 80,
+              });
+              lintResult = await linterService.check(updatedBody, {
+                platform: "threads",
+                threadsGoal: item.threadsGoal,
+                threadsFormat: nextFormat,
+                threadsTopicTag: item.threadsTopicTag,
+                threadsReply: item.threadsReply,
+              });
+            }
+
+            if (internal.abortController.signal.aborted) return;
+
+            planService.saveVersion(itemId, `До: ${taskLabel}`, currentBody);
+            planService.updateItem(itemId, {
+              body: updatedBody,
+              ...(nextFormat !== item.threadsFormat ? { threadsFormat: nextFormat } : {}),
+            });
+            planService.saveVersion(itemId, taskLabel, updatedBody);
+
+            if (mode === "clarify" && answers && memoryService) {
+              const pairs = Object.entries(answers)
+                .filter(([, v]) => typeof v === "string" && v.trim().length > 0)
+                .map(([question, answer]) => ({ question, answer: answer.trim() }));
+              if (pairs.length > 0) {
+                memoryService.learnFromClarifications(pairs);
+              }
+            }
+
+            backgroundManager.updateJob(internal.job.id, {
+              status: "success",
+              stage: "Готово",
+              progress: 100,
+              resultText: updatedBody,
+              lintResult,
+              finishedAt: new Date().toISOString(),
+            });
+          } catch (err) {
+            if (internal.abortController.signal.aborted) return;
+            const msg = err instanceof Error ? err.message : String(err);
+            backgroundManager.updateJob(internal.job.id, {
+              status: "error",
+              stage: "Ошибка",
+              error: msg,
+              finishedAt: new Date().toISOString(),
+            });
+          }
+        })();
+
+        res.json({ job: { ...internal.job } });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  // Reply-First Expert Comment Generator (Mosseri / Matt Navarra growth loop)
+  router.post(
+    "/threads-replies",
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const body = (req.body ?? {}) as {
+          projectId?: unknown;
+          targetPost?: unknown;
+          goal?: unknown;
+        };
+        const targetPost =
+          typeof body.targetPost === "string" ? body.targetPost.trim() : "";
+        if (!targetPost) {
+          res.status(400).json({ error: "Вставьте текст чужого поста из Threads" });
+          return;
+        }
+        const projectId =
+          typeof body.projectId === "string" && body.projectId.trim()
+            ? body.projectId.trim()
+            : DEFAULT_PROJECT_ID;
+        const extraGoal = typeof body.goal === "string" ? body.goal.trim() : undefined;
+
+        const internal = backgroundManager.createJob({
+          kind: "threads_replies",
+          label: "Экспертные ответы Threads",
+          stage: "Подбираю 3 живых комментария...",
+        });
+        backgroundManager.updateJob(internal.job.id, { progress: 25 });
+
+        void (async () => {
+          try {
+            const docs = buildScopedDocs(projectId, null, "threads");
+            const prompt = buildThreadsRepliesPrompt(targetPost, extraGoal, docs);
+            const resText = await agentRegistry.runText("threads", prompt, {
+              signal: internal.abortController.signal,
+              isolateWorkspace: true,
+              effort: "low",
+            });
+            if (internal.abortController.signal.aborted) return;
+
+            const raw = stripWrappingFences(resText.text);
+            let replies: ThreadsReplySuggestion[] = [];
+            const firstBracket = raw.indexOf("[");
+            const lastBracket = raw.lastIndexOf("]");
+            if (firstBracket !== -1 && lastBracket > firstBracket) {
+              try {
+                const parsed = JSON.parse(raw.slice(firstBracket, lastBracket + 1));
+                if (Array.isArray(parsed)) {
+                  replies = parsed
+                    .filter((x) => x && typeof x.reply === "string" && x.reply.trim())
+                    .slice(0, 3)
+                    .map((x, idx) => ({
+                      angle:
+                        typeof x.angle === "string" && x.angle.trim()
+                          ? x.angle.trim()
+                          : `Вариант ${idx + 1}`,
+                      reply: String(x.reply).trim(),
+                      why: typeof x.why === "string" ? x.why.trim() : "",
+                    }));
+                }
+              } catch {
+                // fallback below
+              }
+            }
+            if (replies.length === 0) {
+              replies = [{ angle: "Ответ", reply: raw.slice(0, 450), why: "" }];
+            }
+
+            backgroundManager.updateJob(internal.job.id, {
+              status: "success",
+              stage: "Готово",
+              progress: 100,
+              threadsReplies: replies,
+              finishedAt: new Date().toISOString(),
+            });
+          } catch (err) {
+            if (internal.abortController.signal.aborted) return;
+            const msg = err instanceof Error ? err.message : String(err);
+            backgroundManager.updateJob(internal.job.id, {
+              status: "error",
+              stage: "Ошибка",
               error: msg,
               finishedAt: new Date().toISOString(),
             });

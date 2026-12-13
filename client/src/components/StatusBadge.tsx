@@ -8,6 +8,7 @@ import type {
   ReelFormat,
   ReelGoal,
   TgPostRole,
+  ThreadsGoal,
 } from "@studio/shared";
 import {
   ARTICLE_GOAL_SHORT,
@@ -19,8 +20,9 @@ import {
   REEL_FORMAT_LABELS,
   REEL_GOAL_SHORT,
   TG_ROLE_LABELS,
+  THREADS_GOAL_SHORT,
 } from "@studio/shared";
-import { BookOpen, Clapperboard, Send } from "lucide-react";
+import { AtSign, BookOpen, Clapperboard, Send } from "lucide-react";
 
 export const ALL_STATUSES: ContentStatus[] = [
   "idea",
@@ -127,6 +129,14 @@ export function TypeBadge({
       </span>
     );
   }
+  if (type === "threads") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 text-[11px] font-medium text-emerald-300">
+        <AtSign className="h-3 w-3" />
+        Threads
+      </span>
+    );
+  }
   if (type === "article") {
     const isHabr = platform === "habr";
     return (
@@ -185,6 +195,22 @@ export function CampaignRoleBadge({ role }: { role?: CampaignRole | null }) {
       }`}
     >
       {CAMPAIGN_ROLE_LABELS[role]}
+    </span>
+  );
+}
+
+export function ThreadsGoalBadge({ goal }: { goal?: ThreadsGoal | null }) {
+  if (!goal) return null;
+  const styleMap: Record<ThreadsGoal, string> = {
+    reach: "bg-emerald-500/15 border-emerald-500/30 text-emerald-300",
+    trust: "bg-violet-500/15 border-violet-500/30 text-violet-300",
+    convert: "bg-amber-500/15 border-amber-500/35 text-amber-300",
+  };
+  return (
+    <span
+      className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[11px] font-medium ${styleMap[goal]}`}
+    >
+      {THREADS_GOAL_SHORT[goal]}
     </span>
   );
 }

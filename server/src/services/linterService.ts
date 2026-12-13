@@ -1,12 +1,25 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import type { ArticlePlatform, LintFinding, LintResult } from "@studio/shared";
+import type {
+  ArticlePlatform,
+  LintFinding,
+  LintResult,
+  ThreadsFormat,
+  ThreadsGoal,
+} from "@studio/shared";
 import { checkHabrCompliance } from "./habrCompliance.js";
 import type { SettingsService } from "./settingsService.js";
+import { checkThreadsCompliance } from "./threadsCompliance.js";
+
+export type LintPlatform = ArticlePlatform | "threads";
 
 export interface LintCheckOptions {
-  platform?: ArticlePlatform;
+  platform?: LintPlatform;
   title?: string;
+  threadsGoal?: ThreadsGoal | null;
+  threadsFormat?: ThreadsFormat | null;
+  threadsTopicTag?: string;
+  threadsReply?: string;
 }
 
 const FINDING_RE = /^(ERROR|WARN)\s+(?:строка (\d+)|текст):\s+\[([^\]]+)\]\s*(.*)$/;
@@ -50,7 +63,11 @@ export class LinterService {
       throw err;
     }
 
-    const { stdout, stderr, exitCode } = await this.runPythonLint(lintScriptPath, text);
+    const lintInput =
+      opts?.platform === "threads"
+        ? text.replace(/^[ \t]*(?:---|===)[ \t]*$/gm, "")
+        : text;
+    const { stdout, stderr, exitCode } = await this.runPythonLint(lintScriptPath, lintInput);
 
     let findings: LintFinding[] = [];
     let summaryMatched = false;
@@ -114,6 +131,26 @@ export class LinterService {
 
       if (habrFindings.length > 0) {
         const extraLines = habrFindings.map(
+          (f) => `${f.kind} ${f.line ? `строка ${f.line}` : "текст"}: [${f.rule}] ${f.context}`,
+        );
+        rawOutput = [stdout.trimEnd(), ...extraLines].filter(Boolean).join("\n");
+      }
+
+      summaryMatched = false;
+    }
+
+    // Threads-specific deterministic compliance rules (Meta limits + engagement bait + promo guard)
+    if (opts?.platform === "threads") {
+      const threadsFindings = checkThreadsCompliance(text, {
+        threadsGoal: opts.threadsGoal,
+        threadsFormat: opts.threadsFormat,
+        threadsTopicTag: opts.threadsTopicTag,
+        threadsReply: opts.threadsReply,
+      });
+      findings.push(...threadsFindings);
+
+      if (threadsFindings.length > 0) {
+        const extraLines = threadsFindings.map(
           (f) => `${f.kind} ${f.line ? `строка ${f.line}` : "текст"}: [${f.rule}] ${f.context}`,
         );
         rawOutput = [stdout.trimEnd(), ...extraLines].filter(Boolean).join("\n");

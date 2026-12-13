@@ -19,6 +19,7 @@ import {
 } from "@studio/shared";
 import {
   ArrowRight,
+  AtSign,
   BookOpen,
   Calendar as CalendarIcon,
   ChevronLeft,
@@ -50,6 +51,7 @@ import {
   FunnelStageBadge,
   RoleBadge,
   StatusBadge,
+  ThreadsGoalBadge,
   TypeBadge,
 } from "../components/StatusBadge";
 
@@ -72,7 +74,7 @@ interface PlanPageProps {
   onRefreshPlan: () => Promise<void>;
   onOpenInStudio: (
     item: ContentItem,
-    targetTab?: "tg" | "script" | "montage" | "articles",
+    targetTab?: "tg" | "threads" | "script" | "montage" | "articles",
   ) => void;
   onOpenStrategy?: () => void;
 }
@@ -184,7 +186,7 @@ export function PlanPage({
   };
 
   // Reset channel/campaign filter if switched project doesn't include them
-  const enabledChannels = project?.enabledChannels ?? ["tg", "reel", "article"];
+  const enabledChannels = project?.enabledChannels ?? ["tg", "threads", "reel", "article"];
   useEffect(() => {
     if (typeFilter !== "all" && !enabledChannels.includes(typeFilter)) {
       setTypeFilter("all");
@@ -291,7 +293,7 @@ export function PlanPage({
 
   // Clean 4-column unified Kanban in "all" mode; channel-native columns when filtered by channel
   const kanbanColumns = useMemo<KanbanColumnDef[]>(() => {
-    if (typeFilter === "tg") {
+    if (typeFilter === "tg" || typeFilter === "threads") {
       const base: KanbanColumnDef[] = [
         { id: "idea", label: "Идея", statuses: ["idea"], dropStatus: () => "idea" },
         { id: "draft", label: "Черновик", statuses: ["draft", "script", "moderation"], dropStatus: () => "draft" },
@@ -623,6 +625,7 @@ export function PlanPage({
             <TypeBadge type={item.type} platform={item.platform} />
             <FunnelStageBadge stage={funnel} />
             {item.type === "tg" && <RoleBadge role={item.role} />}
+            {item.type === "threads" && <ThreadsGoalBadge goal={item.threadsGoal} />}
             {item.type === "article" && <ArticleGoalBadge goal={item.articleGoal} />}
             {item.type === "reel" && <FormatBadge format={item.format} />}
           </div>
@@ -707,9 +710,11 @@ export function PlanPage({
               <span className="truncate">
                 {related.type === "tg"
                   ? "ТГ"
-                  : related.type === "article"
-                    ? "Статья"
-                    : "Рилс"}
+                  : related.type === "threads"
+                    ? "Threads"
+                    : related.type === "article"
+                      ? "Статья"
+                      : "Рилс"}
                 : {related.title}
               </span>
             </span>
@@ -729,6 +734,16 @@ export function PlanPage({
               className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#1b2b48] hover:bg-blue-600/80 text-slate-200 hover:text-white transition-colors cursor-pointer"
             >
               <Send className="h-3 w-3" />
+              Открыть
+            </button>
+          ) : item.type === "threads" ? (
+            <button
+              type="button"
+              data-testid={`open-threads-${item.id}`}
+              onClick={() => onOpenInStudio(item, "threads")}
+              className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#1b2b48] hover:bg-emerald-600/80 text-slate-200 hover:text-white transition-colors cursor-pointer"
+            >
+              <AtSign className="h-3 w-3" />
               Открыть
             </button>
           ) : item.type === "article" ? (
@@ -1478,19 +1493,23 @@ export function PlanPage({
                           const pillClass =
                             it.type === "tg"
                               ? "bg-sky-500/15 border-sky-500/30 text-sky-200 hover:bg-sky-500/25"
-                              : it.type === "article"
-                                ? it.platform === "habr"
-                                  ? "bg-teal-500/15 border-teal-500/30 text-teal-200 hover:bg-teal-500/25"
-                                  : "bg-rose-500/15 border-rose-500/30 text-rose-200 hover:bg-rose-500/25"
-                                : "bg-fuchsia-500/15 border-fuchsia-500/30 text-fuchsia-200 hover:bg-fuchsia-500/25";
+                              : it.type === "threads"
+                                ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-200 hover:bg-emerald-500/25"
+                                : it.type === "article"
+                                  ? it.platform === "habr"
+                                    ? "bg-teal-500/15 border-teal-500/30 text-teal-200 hover:bg-teal-500/25"
+                                    : "bg-rose-500/15 border-rose-500/30 text-rose-200 hover:bg-rose-500/25"
+                                  : "bg-fuchsia-500/15 border-fuchsia-500/30 text-fuchsia-200 hover:bg-fuchsia-500/25";
                           const typeShort =
                             it.type === "tg"
                               ? "ТГ"
-                              : it.type === "article"
-                                ? it.platform === "habr"
-                                  ? "Habr"
-                                  : "VC"
-                                : "Рилс";
+                              : it.type === "threads"
+                                ? "Threads"
+                                : it.type === "article"
+                                  ? it.platform === "habr"
+                                    ? "Habr"
+                                    : "VC"
+                                  : "Рилс";
                           return (
                             <div
                               key={it.id}

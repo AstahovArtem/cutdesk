@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ContentItem, Project } from "@studio/shared";
 import { CONTENT_STATUS_LABELS } from "@studio/shared";
 import {
+  AtSign,
   BookOpen,
   CalendarDays,
   Clapperboard,
@@ -24,7 +25,7 @@ interface CommandPaletteProps {
   onSelectProject?: (projectId: string) => void;
   onSelectTab: (tab: StudioTab) => void;
   onOpenItem: (item: ContentItem) => void;
-  onCreateQuick: (type: "tg" | "reel" | "article") => void;
+  onCreateQuick: (type: "tg" | "reel" | "article" | "threads") => void;
 }
 
 interface PaletteEntry {
@@ -53,12 +54,23 @@ export function CommandPalette({
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (open) {
-      setQuery("");
-      setActiveIndex(0);
-      setTimeout(() => inputRef.current?.focus(), 10);
-    }
-  }, [open]);
+    if (!open) return;
+    setQuery("");
+    setActiveIndex(0);
+    inputRef.current?.focus();
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 10);
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("keydown", onGlobalKeyDown);
+    };
+  }, [open, onClose]);
 
   const entries = useMemo<PaletteEntry[]>(() => {
     const actions: PaletteEntry[] = [
@@ -69,6 +81,14 @@ export function CommandPalette({
         icon: Plus,
         accent: "text-blue-400",
         run: () => onCreateQuick("tg"),
+      },
+      {
+        id: "act-new-threads",
+        group: "Действия",
+        title: "Новый пост в Threads",
+        icon: Plus,
+        accent: "text-emerald-400",
+        run: () => onCreateQuick("threads"),
       },
       {
         id: "act-new-reel",
@@ -132,6 +152,13 @@ export function CommandPalette({
         run: () => onSelectTab("tg"),
       },
       {
+        id: "tab-threads",
+        group: "Разделы",
+        title: "Threads",
+        icon: AtSign,
+        run: () => onSelectTab("threads"),
+      },
+      {
         id: "tab-reels",
         group: "Разделы",
         title: "Reels",
@@ -169,26 +196,32 @@ export function CommandPalette({
         meta: `${
           item.type === "tg"
             ? "ТГ"
-            : item.type === "article"
-              ? item.platform === "habr"
-                ? "Habr"
-                : "VC.ru"
-              : "Рилс"
+            : item.type === "threads"
+              ? "Threads"
+              : item.type === "article"
+                ? item.platform === "habr"
+                  ? "Habr"
+                  : "VC.ru"
+                : "Рилс"
         } · ${CONTENT_STATUS_LABELS[item.status]}`,
         icon:
           item.type === "tg"
             ? Send
-            : item.type === "article"
-              ? BookOpen
-              : Clapperboard,
+            : item.type === "threads"
+              ? AtSign
+              : item.type === "article"
+                ? BookOpen
+                : Clapperboard,
         accent:
           item.type === "tg"
             ? "text-sky-400"
-            : item.type === "article"
-              ? item.platform === "habr"
-                ? "text-teal-400"
-                : "text-rose-400"
-              : "text-violet-400",
+            : item.type === "threads"
+              ? "text-emerald-400"
+              : item.type === "article"
+                ? item.platform === "habr"
+                  ? "text-teal-400"
+                  : "text-rose-400"
+                : "text-violet-400",
         run: () => onOpenItem(item),
       }));
 

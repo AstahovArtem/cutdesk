@@ -615,7 +615,7 @@ export function createReelsRouter(reelService: ReelService): Router {
   // Stream video (HTTP 206 Range) or image media
   router.get(
     "/:slug/media/:kind",
-    (req: Request, res: Response, next: NextFunction) => {
+    async (req: Request, res: Response, next: NextFunction) => {
       try {
         const slug = String(req.params.slug ?? "");
         const kind = String(req.params.kind ?? "");
@@ -629,7 +629,7 @@ export function createReelsRouter(reelService: ReelService): Router {
             ? req.query.file.trim()
             : undefined;
 
-        const media = reelService.resolveMediaFile(
+        const media = await reelService.resolveMediaFileForStreaming(
           slug,
           kind as
             | "output"

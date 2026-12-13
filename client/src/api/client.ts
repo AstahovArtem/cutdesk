@@ -41,6 +41,8 @@ import type {
   TelegramPublishResponse,
   TelegramStatusResponse,
   TgPublishMode,
+  ThreadsFormat,
+  ThreadsGoal,
   Topic,
   UpdateCampaignInput,
   UpdateContentItemInput,
@@ -90,6 +92,7 @@ export interface GlobalFixesResponse {
 export interface StudioDocsResponse {
   geminiMd: string;
   tgStyle: string;
+  threadsStyle: string;
   articleStyle: string;
   reelDirector: string;
   reelEditor: string;
@@ -103,6 +106,7 @@ export interface WeeklyPlanResponse {
 export type AgentAction =
   | "chat"
   | "draft_tg"
+  | "draft_threads"
   | "draft_article"
   | "humanize"
   | "script_interview"
@@ -201,7 +205,7 @@ export const api = {
   getDocs: () => request<StudioDocsResponse>("/api/settings/docs"),
 
   updateDoc: (
-    key: "geminiMd" | "tgStyle" | "articleStyle" | "reelDirector" | "reelEditor",
+    key: "geminiMd" | "tgStyle" | "threadsStyle" | "articleStyle" | "reelDirector" | "reelEditor",
     content: string,
   ) =>
     request<{ ok: true; path: string }>("/api/settings/docs", {
@@ -432,7 +436,14 @@ export const api = {
   // --- Anti-AI Linter ---
   checkLinter: (
     text: string,
-    opts?: { platform?: ArticlePlatform; title?: string },
+    opts?: {
+      platform?: ArticlePlatform | "threads";
+      title?: string;
+      threadsGoal?: ThreadsGoal | null;
+      threadsFormat?: ThreadsFormat | null;
+      threadsTopicTag?: string;
+      threadsReply?: string;
+    },
   ) =>
     request<LintResult>("/api/linter/check", {
       method: "POST",
@@ -440,6 +451,10 @@ export const api = {
         text,
         ...(opts?.platform ? { platform: opts.platform } : {}),
         ...(opts?.title ? { title: opts.title } : {}),
+        ...(opts?.threadsGoal ? { threadsGoal: opts.threadsGoal } : {}),
+        ...(opts?.threadsFormat ? { threadsFormat: opts.threadsFormat } : {}),
+        ...(opts?.threadsTopicTag ? { threadsTopicTag: opts.threadsTopicTag } : {}),
+        ...(opts?.threadsReply ? { threadsReply: opts.threadsReply } : {}),
       }),
     }),
 
@@ -624,16 +639,72 @@ export const api = {
       body: JSON.stringify(input),
     }),
 
+  runThreadsPipeline: (input: {
+    itemId: string;
+    ideaText?: string;
+    title?: string;
+    threadsGoal?: ThreadsGoal;
+    threadsFormat?: ThreadsFormat;
+    threadsTopicTag?: string;
+  }) =>
+    request<{ job: AgentBackgroundJob }>("/api/agent/threads-pipeline", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  runThreadsRefine: (input: {
+    itemId: string;
+    mode:
+      | "shorten"
+      | "to_chain"
+      | "livelier"
+      | "discussion"
+      | "less_promo"
+      | "clarify"
+      | "custom";
+    instruction?: string;
+    currentBody?: string;
+    answers?: Record<string, string>;
+  }) =>
+    request<{ job: AgentBackgroundJob }>("/api/agent/threads-refine", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  runThreadsHooks: (input: { itemId: string; sourceText?: string }) =>
+    request<{ job: AgentBackgroundJob }>("/api/agent/threads-hooks", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  runThreadsReplies: (input: {
+    projectId?: string;
+    targetPost: string;
+    goal?: string;
+  }) =>
+    request<{ job: AgentBackgroundJob }>("/api/agent/threads-replies", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
   repurposeItem: (
     itemId: string,
-    targetType: "tg" | "reel",
+    targetType: "tg" | "reel" | "threads",
     reelGoal?: "reach" | "trust" | "convert",
+    threadsGoal?: ThreadsGoal,
+    threadsFormat?: ThreadsFormat,
   ) =>
     request<{ item: ContentItem; job: AgentBackgroundJob }>(
       "/api/agent/repurpose",
       {
         method: "POST",
-        body: JSON.stringify({ itemId, targetType, reelGoal }),
+        body: JSON.stringify({
+          itemId,
+          targetType,
+          reelGoal,
+          threadsGoal,
+          threadsFormat,
+        }),
       },
     ),
 

@@ -97,12 +97,13 @@ function formatDurationMs(ms?: number | null): string {
 interface WorkspaceDocs {
   geminiMd: string;
   tgStyle: string;
+  threadsStyle: string;
   articleStyle: string;
   reelDirector: string;
   reelEditor: string;
 }
 
-type DocTab = "geminiMd" | "tgStyle" | "articleStyle" | "reelDirector" | "reelEditor";
+type DocTab = "geminiMd" | "tgStyle" | "threadsStyle" | "articleStyle" | "reelDirector" | "reelEditor";
 
 interface FixRow {
   id: string;
@@ -540,6 +541,7 @@ export function SettingsPage({ projectId, onSettingsChanged }: SettingsPageProps
   const docTabs: Array<{ id: DocTab; label: string }> = [
     { id: "geminiMd", label: "GEMINI.md" },
     { id: "tgStyle", label: "tg-style.md" },
+    { id: "threadsStyle", label: "threads-style.md" },
     { id: "articleStyle", label: "articles-style.md" },
     { id: "reelDirector", label: "reel-director" },
     { id: "reelEditor", label: "reel-editor" },
@@ -1567,6 +1569,41 @@ export function SettingsPage({ projectId, onSettingsChanged }: SettingsPageProps
             className="w-full rounded-xl border border-[#263656] bg-[#0f172a] px-3.5 py-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-400 focus:outline-none resize-y"
           />
         </label>
+
+        <div className="pt-2 border-t border-[#1f2e4b] space-y-3">
+          <label className="flex items-center gap-2.5 rounded-xl border border-[#263656] bg-[#0f172a] px-3.5 py-2.5 text-xs text-slate-200 cursor-pointer w-fit">
+            <input
+              type="checkbox"
+              checked={pipelineCfg.threadsAutoHumanize !== false}
+              onChange={(e) =>
+                setPipelineCfg((prev) => ({
+                  ...prev,
+                  threadsAutoHumanize: e.target.checked,
+                }))
+              }
+              className="h-4 w-4 accent-emerald-400"
+            />
+            Авто-чистка и проверка лимитов Threads после генерации
+          </label>
+
+          <label className="block space-y-1.5 text-xs">
+            <span className="font-medium text-slate-300">
+              Дополнительные указания для пайплайна Threads
+            </span>
+            <textarea
+              rows={2}
+              value={pipelineCfg.threadsExtraPrompt ?? ""}
+              onChange={(e) =>
+                setPipelineCfg((prev) => ({
+                  ...prev,
+                  threadsExtraPrompt: e.target.value,
+                }))
+              }
+              placeholder="Например: больше живого юмора разработчика, не ставить ссылки в 1-й пост..."
+              className="w-full rounded-xl border border-[#263656] bg-[#0f172a] px-3.5 py-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none resize-y"
+            />
+          </label>
+        </div>
       </section>
 
       {/* SECTION 2: WORKSPACE FOLDERS & PATHS */}

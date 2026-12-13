@@ -15,6 +15,8 @@ import type {
   ReelFormat,
   ReelGoal,
   TgPostRole,
+  ThreadsFormat,
+  ThreadsGoal,
   Topic,
   UpdateContentItemInput,
 } from "@studio/shared";
@@ -23,7 +25,7 @@ import type { StudioDb } from "../db/database.js";
 import { exportDbToPlanJs, importPlanJsIntoDb } from "../db/planSync.js";
 import type { SettingsService } from "./settingsService.js";
 
-const VALID_TYPES = new Set<ContentType>(["tg", "reel", "article"]);
+const VALID_TYPES = new Set<ContentType>(["tg", "reel", "article", "threads"]);
 const VALID_STATUSES = new Set<ContentStatus>([
   "idea",
   "script",
@@ -45,6 +47,15 @@ const VALID_FORMATS = new Set<ReelFormat>([
 ]);
 const VALID_PLATFORMS = new Set<ArticlePlatform>(["habr", "vc"]);
 const VALID_ARTICLE_GOALS = new Set<ArticleGoal>(["useful", "case", "native_promo"]);
+const VALID_THREADS_GOALS = new Set<ThreadsGoal>(["reach", "trust", "convert"]);
+const VALID_THREADS_FORMATS = new Set<ThreadsFormat>([
+  "single",
+  "chain",
+  "take",
+  "question",
+  "build_in_public",
+  "long_note",
+]);
 const VALID_FUNNEL_STAGES = new Set<FunnelStage>(["awareness", "trust", "conversion"]);
 const VALID_CAMPAIGN_ROLES = new Set<CampaignRole>(["hub", "spoke"]);
 
@@ -84,6 +95,10 @@ interface ContentItemRow {
   article_goal: string | null;
   hubs: string;
   publish_meta_json: string;
+  threads_goal: string | null;
+  threads_format: string | null;
+  threads_topic_tag: string;
+  threads_reply: string;
   date: string | null;
   body: string;
   notes: string;
@@ -161,10 +176,12 @@ function rowToItem(row: ContentItemRow): ContentItem {
   const role = (row.role as TgPostRole | null) ?? null;
   const reelGoal = (row.reel_goal as ReelGoal | null) ?? null;
   const articleGoal = (row.article_goal as ArticleGoal | null) ?? null;
+  const threadsGoal = (row.threads_goal as ThreadsGoal | null) ?? null;
+  const threadsFormat = (row.threads_format as ThreadsFormat | null) ?? null;
   const funnelStage =
     row.funnel_stage && VALID_FUNNEL_STAGES.has(row.funnel_stage as FunnelStage)
       ? (row.funnel_stage as FunnelStage)
-      : inferFunnelStage({ type, role, reelGoal, articleGoal });
+      : inferFunnelStage({ type, role, reelGoal, articleGoal, threadsGoal });
   return {
     id: row.id,
     projectId: row.project_id || DEFAULT_PROJECT_ID,
@@ -187,6 +204,10 @@ function rowToItem(row: ContentItemRow): ContentItem {
     articleGoal,
     hubs: row.hubs ?? "",
     publishMeta: parsePublishMeta(row.publish_meta_json),
+    threadsGoal,
+    threadsFormat,
+    threadsTopicTag: row.threads_topic_tag ?? "",
+    threadsReply: row.threads_reply ?? "",
     date: row.date ?? null,
     body: row.body ?? "",
     notes: row.notes ?? "",
@@ -258,7 +279,8 @@ export class PlanService {
       ? (this.studioDb.db
           .prepare(
             `SELECT id, project_id, topic_id, campaign_id, campaign_order, campaign_role, funnel_stage,
-                    type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json, date,
+                    type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json,
+                    threads_goal, threads_format, threads_topic_tag, threads_reply, date,
                     body, notes, hook_title, cheat_sheet, shot_notes, caption, links_json,
                     related_item_id, reel_dir, in_plan, created_at, updated_at
              FROM content_items
@@ -269,7 +291,8 @@ export class PlanService {
       : (this.studioDb.db
           .prepare(
             `SELECT id, project_id, topic_id, campaign_id, campaign_order, campaign_role, funnel_stage,
-                    type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json, date,
+                    type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json,
+                    threads_goal, threads_format, threads_topic_tag, threads_reply, date,
                     body, notes, hook_title, cheat_sheet, shot_notes, caption, links_json,
                     related_item_id, reel_dir, in_plan, created_at, updated_at
              FROM content_items
@@ -288,7 +311,8 @@ export class PlanService {
     const row = this.studioDb.db
       .prepare(
         `SELECT id, project_id, topic_id, campaign_id, campaign_order, campaign_role, funnel_stage,
-                type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json, date,
+                type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json,
+                threads_goal, threads_format, threads_topic_tag, threads_reply, date,
                 body, notes, hook_title, cheat_sheet, shot_notes, caption, links_json,
                 related_item_id, reel_dir, in_plan, created_at, updated_at
          FROM content_items WHERE id = ?`,
@@ -352,6 +376,20 @@ export class PlanService {
       input.publishMeta && typeof input.publishMeta === "object"
         ? JSON.stringify(input.publishMeta)
         : "";
+    const threadsGoal: ThreadsGoal | null =
+      input.threadsGoal && VALID_THREADS_GOALS.has(input.threadsGoal)
+        ? input.threadsGoal
+        : input.type === "threads"
+          ? "reach"
+          : null;
+    const threadsFormat: ThreadsFormat | null =
+      input.threadsFormat && VALID_THREADS_FORMATS.has(input.threadsFormat)
+        ? input.threadsFormat
+        : input.type === "threads"
+          ? "single"
+          : null;
+    const threadsTopicTag = (input.threadsTopicTag ?? "").trim().slice(0, 50);
+    const threadsReply = input.threadsReply ?? "";
 
     let id = typeof input.id === "string" ? input.id.trim() : "";
     if (!id) {
@@ -389,7 +427,7 @@ export class PlanService {
     const funnelStage: FunnelStage =
       input.funnelStage && VALID_FUNNEL_STAGES.has(input.funnelStage)
         ? input.funnelStage
-        : inferFunnelStage({ type: input.type, role, reelGoal, articleGoal });
+        : inferFunnelStage({ type: input.type, role, reelGoal, articleGoal, threadsGoal });
     const campaignId = input.campaignId ? input.campaignId.trim() : null;
     const campaignOrder =
       typeof input.campaignOrder === "number" && Number.isFinite(input.campaignOrder)
@@ -406,10 +444,11 @@ export class PlanService {
       .prepare(
         `INSERT INTO content_items (
            id, project_id, topic_id, campaign_id, campaign_order, campaign_role, funnel_stage,
-           type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json, date,
+           type, title, status, role, reel_goal, format, series, platform, article_goal, hubs, publish_meta_json,
+           threads_goal, threads_format, threads_topic_tag, threads_reply, date,
            body, notes, hook_title, cheat_sheet, shot_notes, caption, links_json,
            related_item_id, reel_dir, in_plan, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -430,6 +469,10 @@ export class PlanService {
         articleGoal,
         hubs,
         publishMetaJson,
+        threadsGoal,
+        threadsFormat,
+        threadsTopicTag,
+        threadsReply,
         input.date ? input.date.trim() : null,
         input.body ?? "",
         input.notes ?? "",
@@ -594,6 +637,32 @@ export class PlanService {
           ? JSON.stringify(input.publishMeta)
           : "",
       );
+    }
+
+    if (input.threadsGoal !== undefined) {
+      if (input.threadsGoal !== null && !VALID_THREADS_GOALS.has(input.threadsGoal)) {
+        throw httpError(400, `Некорректная цель Threads: ${String(input.threadsGoal)}`);
+      }
+      sets.push("threads_goal = ?");
+      params.push(input.threadsGoal);
+    }
+
+    if (input.threadsFormat !== undefined) {
+      if (input.threadsFormat !== null && !VALID_THREADS_FORMATS.has(input.threadsFormat)) {
+        throw httpError(400, `Некорректный формат Threads: ${String(input.threadsFormat)}`);
+      }
+      sets.push("threads_format = ?");
+      params.push(input.threadsFormat);
+    }
+
+    if (input.threadsTopicTag !== undefined) {
+      sets.push("threads_topic_tag = ?");
+      params.push(input.threadsTopicTag.trim().slice(0, 50));
+    }
+
+    if (input.threadsReply !== undefined) {
+      sets.push("threads_reply = ?");
+      params.push(input.threadsReply);
     }
 
     if (input.date !== undefined) {

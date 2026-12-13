@@ -1,4 +1,4 @@
-export type ContentType = "tg" | "reel" | "article";
+export type ContentType = "tg" | "reel" | "article" | "threads";
 
 export type FunnelStage = "awareness" | "trust" | "conversion";
 
@@ -40,6 +40,7 @@ export const CHANNEL_LABELS: Record<ContentType, string> = {
   tg: "Telegram",
   reel: "Reels",
   article: "Статьи",
+  threads: "Threads",
 };
 
 export const CONTENT_METRIC_RATING_LABELS: Record<ContentMetricRating, string> = {
@@ -226,6 +227,8 @@ export interface ProposedCampaignStep {
   platform?: ArticlePlatform | null;
   role?: TgPostRole | null;
   format?: ReelFormat | null;
+  threadsGoal?: ThreadsGoal | null;
+  threadsFormat?: ThreadsFormat | null;
   summary: string;
   hookOrDraft?: string;
   cta?: string;
@@ -425,6 +428,22 @@ export type ReelGoal = "reach" | "trust" | "convert";
 
 export type ReelFormat = "story" | "contrast" | "kitchen" | "skit" | "replica";
 
+export type ThreadsGoal = "reach" | "trust" | "convert";
+
+export type ThreadsFormat =
+  | "single"
+  | "chain"
+  | "take"
+  | "question"
+  | "build_in_public"
+  | "long_note";
+
+export interface ThreadsReplySuggestion {
+  angle: string;
+  reply: string;
+  why: string;
+}
+
 export interface ContentLink {
   label: string;
   url: string;
@@ -459,6 +478,10 @@ export interface ContentItem {
   articleGoal?: ArticleGoal | null;
   hubs?: string;
   publishMeta?: ArticlePublishMeta | null;
+  threadsGoal?: ThreadsGoal | null;
+  threadsFormat?: ThreadsFormat | null;
+  threadsTopicTag?: string;
+  threadsReply?: string;
   date?: string | null; // "YYYY-MM-DD" or "YYYY-MM-DD HH:MM"
   body: string;
   notes: string;
@@ -493,6 +516,10 @@ export interface CreateContentItemInput {
   articleGoal?: ArticleGoal | null;
   hubs?: string;
   publishMeta?: ArticlePublishMeta | null;
+  threadsGoal?: ThreadsGoal | null;
+  threadsFormat?: ThreadsFormat | null;
+  threadsTopicTag?: string;
+  threadsReply?: string;
   date?: string | null;
   body?: string;
   notes?: string;
@@ -524,6 +551,10 @@ export interface UpdateContentItemInput {
   articleGoal?: ArticleGoal | null;
   hubs?: string;
   publishMeta?: ArticlePublishMeta | null;
+  threadsGoal?: ThreadsGoal | null;
+  threadsFormat?: ThreadsFormat | null;
+  threadsTopicTag?: string;
+  threadsReply?: string;
   date?: string | null;
   body?: string;
   notes?: string;
@@ -585,6 +616,7 @@ export interface StudioSettings {
   lintScriptPath: string;
   geminiMdPath: string;
   tgStylePath: string;
+  threadsStylePath: string;
   articleStylePath: string;
   reelDirectorPath: string;
   reelEditorPath: string;
@@ -641,6 +673,9 @@ export interface ParsedIdea {
   platform?: ArticlePlatform | null;
   articleGoal?: ArticleGoal | null;
   hubs?: string;
+  threadsGoal?: ThreadsGoal | null;
+  threadsFormat?: ThreadsFormat | null;
+  threadsTopicTag?: string;
   summary: string;
   draftOrHook: string;
   notes?: string;
@@ -660,7 +695,7 @@ export interface InboxEntry {
 }
 
 // --- AI Agent Chat ---
-export type ChatScope = "inbox" | "tg" | "script" | "montage" | "plan" | "article" | "strategy";
+export type ChatScope = "inbox" | "tg" | "threads" | "script" | "montage" | "plan" | "article" | "strategy";
 
 export interface ChatAttachment {
   kind: "image" | "file";
@@ -732,6 +767,8 @@ export interface PipelineConfig {
   inboxExtraPrompt: string;
   articleAutoHumanize?: boolean;
   articleExtraPrompt?: string;
+  threadsAutoHumanize?: boolean;
+  threadsExtraPrompt?: string;
 }
 
 export interface AgentBackgroundJob {
@@ -741,6 +778,10 @@ export interface AgentBackgroundJob {
     | "tg_pipeline"
     | "tg_refine"
     | "tg_hooks"
+    | "threads_pipeline"
+    | "threads_refine"
+    | "threads_hooks"
+    | "threads_replies"
     | "reel_script_pipeline"
     | "reel_script_refine"
     | "reel_script_hooks"
@@ -771,6 +812,9 @@ export interface AgentBackgroundJob {
   caption?: string | null;
   reelGoal?: ReelGoal | null;
   series?: string | null;
+  threadsTopicTag?: string | null;
+  threadsReply?: string | null;
+  threadsReplies?: ThreadsReplySuggestion[] | null;
   lintResult?: LintResult | null;
   hooks?: HookVariant[] | null;
   error?: string | null;
@@ -1010,6 +1054,31 @@ export const REEL_FORMAT_LABELS: Record<ReelFormat, string> = {
   replica: "Короткая реплика",
 };
 
+export const THREADS_GOAL_LABELS: Record<ThreadsGoal, string> = {
+  reach: "Охват и дискуссия (55%)",
+  trust: "Доверие и закулисье (30%)",
+  convert: "Продукт / мост в ТГ (15%)",
+};
+
+export const THREADS_GOAL_SHORT: Record<ThreadsGoal, string> = {
+  reach: "Охват",
+  trust: "Доверие",
+  convert: "Продукт",
+};
+
+export const THREADS_FORMAT_LABELS: Record<ThreadsFormat, string> = {
+  single: "Пост (≤500)",
+  chain: "Цепочка (тред)",
+  take: "Острый тезис",
+  question: "Вопрос / спор",
+  build_in_public: "Закулисье",
+  long_note: "Лонгрид-вложение",
+};
+
+export const THREADS_MAX_CHARS = 500;
+export const THREADS_ATTACHMENT_MAX_CHARS = 10_000;
+export const THREADS_TAG_MAX_CHARS = 50;
+
 export const ARTICLE_PLATFORM_LABELS: Record<ArticlePlatform, string> = {
   habr: "Habr",
   vc: "VC.ru",
@@ -1071,6 +1140,7 @@ export const CHANNEL_STATUSES: Record<ContentType, ContentStatus[]> = {
   tg: ["idea", "draft", "scheduled", "published"],
   reel: ["idea", "script", "filmed", "edited", "scheduled", "published"],
   article: ["idea", "draft", "moderation", "scheduled", "published"],
+  threads: ["idea", "draft", "scheduled", "published"],
 };
 
 export function inferFunnelStage(item: {
@@ -1079,6 +1149,7 @@ export function inferFunnelStage(item: {
   role?: TgPostRole | null;
   reelGoal?: ReelGoal | null;
   articleGoal?: ArticleGoal | null;
+  threadsGoal?: ThreadsGoal | null;
 }): FunnelStage {
   if (
     item.funnelStage === "awareness" ||
@@ -1090,6 +1161,11 @@ export function inferFunnelStage(item: {
   if (item.type === "reel") {
     if (item.reelGoal === "convert") return "conversion";
     if (item.reelGoal === "trust") return "trust";
+    return "awareness";
+  }
+  if (item.type === "threads") {
+    if (item.threadsGoal === "convert") return "conversion";
+    if (item.threadsGoal === "trust") return "trust";
     return "awareness";
   }
   if (item.type === "article") {

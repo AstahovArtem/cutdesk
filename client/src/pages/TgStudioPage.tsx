@@ -61,6 +61,7 @@ interface TgStudioPageProps {
   onSelectItemId: (id: string | null) => void;
   onRefreshPlan: () => Promise<void>;
   onOpenReelItem?: (itemId: string) => void;
+  onOpenThreadsItem?: (itemId: string) => void;
   providerStatus: ProviderStatus | null;
   backgroundJobs?: AgentBackgroundJob[];
   onRefreshJobs?: () => Promise<void>;
@@ -327,6 +328,7 @@ export function TgStudioPage({
   onSelectItemId,
   onRefreshPlan,
   onOpenReelItem,
+  onOpenThreadsItem,
   providerStatus,
   backgroundJobs = [],
   onRefreshJobs,
@@ -1011,6 +1013,41 @@ export function TgStudioPage({
     }
   };
 
+  const handleRepurposeToThreads = async (
+    format: "single" | "chain",
+    itemOverride?: ContentItem,
+  ) => {
+    const source = itemOverride ?? selectedItem;
+    if (!source || repurposing) return;
+    const isCurrent = selectedItem?.id === source.id;
+    if (isCurrent && !body.trim() && !ideaNotes.trim()) return;
+    setShowRepurposeMenu(false);
+    setContextMenu(null);
+    setRepurposing(true);
+    setJobError(null);
+    try {
+      if (isCurrent && dirty) {
+        await handleSave();
+      }
+      const res = await api.repurposeItem(
+        source.id,
+        "threads",
+        undefined,
+        role === "diary" ? "trust" : "reach",
+        format,
+      );
+      await onRefreshPlan();
+      await onRefreshJobs?.();
+      onOpenThreadsItem?.(res.item.id);
+    } catch (err) {
+      setJobError(
+        err instanceof Error ? err.message : "Не удалось переупаковать в Threads",
+      );
+    } finally {
+      setRepurposing(false);
+    }
+  };
+
   const handleMarkFinal = async (targetStatus: "scheduled" | "published") => {
     if (!selectedItem) return;
     setStatus(targetStatus);
@@ -1355,6 +1392,38 @@ export function TgStudioPage({
                         </div>
                         <div className="text-[11px] text-slate-400 pl-4 mt-0.5">
                           Показ сервиса, мост в ТГ
+                        </div>
+                      </button>
+
+                      <div className="my-1 border-t border-white/[0.08]" />
+
+                      <button
+                        type="button"
+                        data-testid="tg-repurpose-threads-single"
+                        onClick={() => void handleRepurposeToThreads("single")}
+                        className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-white/[0.06] transition-colors cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2 text-xs font-semibold text-slate-100">
+                          <span className="h-2 w-2 rounded-full bg-emerald-400 shrink-0" />
+                          В Threads · пост
+                        </div>
+                        <div className="text-[11px] text-slate-400 pl-4 mt-0.5">
+                          Нативная выжимка ≤500 симв.
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid="tg-repurpose-threads-chain"
+                        onClick={() => void handleRepurposeToThreads("chain")}
+                        className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-white/[0.06] transition-colors cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2 text-xs font-semibold text-slate-100">
+                          <span className="h-2 w-2 rounded-full bg-teal-400 shrink-0" />
+                          В Threads · цепочка
+                        </div>
+                        <div className="text-[11px] text-slate-400 pl-4 mt-0.5">
+                          Тред из 3–5 коротких постов
                         </div>
                       </button>
                     </div>

@@ -23,6 +23,7 @@ import { ReelsPage } from "./pages/ReelsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { StrategyPage } from "./pages/StrategyPage";
 import { TgStudioPage } from "./pages/TgStudioPage";
+import { ThreadsStudioPage } from "./pages/ThreadsStudioPage";
 
 const ACTIVE_PROJECT_STORAGE_KEY = "cutdeck.activeProjectId";
 
@@ -203,6 +204,7 @@ export function App() {
     const ch = activeProject.enabledChannels;
     if (
       (activeTab === "tg" && !ch.includes("tg")) ||
+      (activeTab === "threads" && !ch.includes("threads")) ||
       (activeTab === "reels" && !ch.includes("reel")) ||
       (activeTab === "articles" && !ch.includes("article"))
     ) {
@@ -262,7 +264,7 @@ export function App() {
   };
 
   const handleQuickCreate = useCallback(
-    async (type: "tg" | "reel" | "article") => {
+    async (type: "tg" | "reel" | "article" | "threads") => {
       try {
         const defaultTopicId =
           type === "article"
@@ -275,9 +277,11 @@ export function App() {
           title:
             type === "tg"
               ? "Новый пост"
-              : type === "article"
-                ? "Новая статья"
-                : "Новый рилс",
+              : type === "threads"
+                ? "Новый пост в Threads"
+                : type === "article"
+                  ? "Новая статья"
+                  : "Новый рилс",
           type,
           topicId: defaultTopicId,
           status: type === "reel" ? "script" : "idea",
@@ -286,12 +290,16 @@ export function App() {
           platform: type === "article" ? "vc" : null,
           articleGoal: type === "article" ? "case" : null,
           hubs: type === "article" ? "ИИ" : "",
+          threadsGoal: type === "threads" ? "reach" : null,
+          threadsFormat: type === "threads" ? "single" : null,
           body: "",
         });
         await refreshPlan();
         setSelectedItemId(created.id);
         if (type === "tg") {
           setActiveTab("tg");
+        } else if (type === "threads") {
+          setActiveTab("threads");
         } else if (type === "article") {
           setActiveTab("articles");
         } else {
@@ -315,6 +323,7 @@ export function App() {
     const activeItems = items.filter((i) => i.status !== "published");
     const plannedActiveItems = activeItems.filter((i) => i.inPlan !== false);
     const tgCount = activeItems.filter((i) => i.type === "tg").length;
+    const threadsCount = activeItems.filter((i) => i.type === "threads").length;
     const reelsCount = activeItems.filter((i) => i.type === "reel").length;
     const articlesCount = activeItems.filter((i) => i.type === "article").length;
     const activeChains = campaigns.filter(
@@ -325,16 +334,21 @@ export function App() {
       inbox: inboxNewCount,
       plan: plannedActiveItems.length,
       tg: tgCount,
+      threads: threadsCount,
       reels: reelsCount,
       articles: articlesCount,
     };
   }, [items, campaigns, inboxNewCount]);
 
   const handleOpenInStudio = useCallback(
-    (item: ContentItem, targetTab?: "tg" | "script" | "montage" | "articles") => {
+    (item: ContentItem, targetTab?: "tg" | "threads" | "script" | "montage" | "articles") => {
       setSelectedItemId(item.id);
       if (targetTab === "articles" || item.type === "article") {
         setActiveTab("articles");
+        return;
+      }
+      if (targetTab === "threads" || item.type === "threads") {
+        setActiveTab("threads");
         return;
       }
       if (targetTab === "script") {
@@ -368,6 +382,7 @@ export function App() {
     inbox: "Инбокс",
     plan: "План",
     tg: "Telegram",
+    threads: "Threads",
     reels: "Reels",
     articles: "Статьи",
     settings: "Настройки",
@@ -438,6 +453,13 @@ export function App() {
             ) {
               setActiveTab("tg");
             } else if (
+              job.kind === "threads_pipeline" ||
+              job.kind === "threads_refine" ||
+              job.kind === "threads_hooks" ||
+              job.kind === "threads_replies"
+            ) {
+              setActiveTab("threads");
+            } else if (
               job.kind === "article_pipeline" ||
               job.kind === "article_refine" ||
               job.kind === "article_titles" ||
@@ -467,6 +489,8 @@ export function App() {
                 : undefined;
               if (found?.type === "tg") {
                 setActiveTab("tg");
+              } else if (found?.type === "threads") {
+                setActiveTab("threads");
               } else {
                 if (found) setSelectedSlug(deriveReelSlug(found));
                 setReelsStage("script");
@@ -484,6 +508,8 @@ export function App() {
               if (found) {
                 if (found.type === "tg") {
                   setActiveTab("tg");
+                } else if (found.type === "threads") {
+                  setActiveTab("threads");
                 } else {
                   setSelectedSlug(deriveReelSlug(found));
                   setReelsStage("script");
@@ -562,6 +588,33 @@ export function App() {
                 selectedItemId={selectedItemId}
                 onSelectItemId={setSelectedItemId}
                 onRefreshPlan={refreshPlan}
+                onOpenReelItem={(id: string) => {
+                  setSelectedItemId(id);
+                  setReelsStage("script");
+                  setActiveTab("reels");
+                }}
+                onOpenThreadsItem={(id: string) => {
+                  setSelectedItemId(id);
+                  setActiveTab("threads");
+                }}
+                providerStatus={providerStatus}
+                backgroundJobs={backgroundJobs}
+                onRefreshJobs={refreshBackgroundJobs}
+              />
+            )}
+
+            {activeTab === "threads" && (
+              <ThreadsStudioPage
+                projectId={effectiveProjectId}
+                topics={topics}
+                items={items}
+                selectedItemId={selectedItemId}
+                onSelectItemId={setSelectedItemId}
+                onRefreshPlan={refreshPlan}
+                onOpenTgItem={(id: string) => {
+                  setSelectedItemId(id);
+                  setActiveTab("tg");
+                }}
                 onOpenReelItem={(id: string) => {
                   setSelectedItemId(id);
                   setReelsStage("script");

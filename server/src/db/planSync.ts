@@ -9,10 +9,12 @@ import type {
   ContentType,
   ReelFormat,
   TgPostRole,
+  ThreadsFormat,
+  ThreadsGoal,
 } from "@studio/shared";
 import type { StudioDb } from "./database.js";
 
-const VALID_TYPES = new Set<ContentType>(["tg", "reel", "article"]);
+const VALID_TYPES = new Set<ContentType>(["tg", "reel", "article", "threads"]);
 const VALID_STATUSES = new Set<ContentStatus>([
   "idea",
   "script",
@@ -27,6 +29,15 @@ const VALID_ROLES = new Set<TgPostRole>(["for_you", "diary"]);
 const VALID_FORMATS = new Set<ReelFormat>(["story", "contrast", "kitchen", "skit", "replica"]);
 const VALID_PLATFORMS = new Set<ArticlePlatform>(["habr", "vc"]);
 const VALID_ARTICLE_GOALS = new Set<ArticleGoal>(["useful", "case", "native_promo"]);
+const VALID_THREADS_GOALS = new Set<ThreadsGoal>(["reach", "trust", "convert"]);
+const VALID_THREADS_FORMATS = new Set<ThreadsFormat>([
+  "single",
+  "chain",
+  "take",
+  "question",
+  "build_in_public",
+  "long_note",
+]);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?$/;
 
 interface RawPlanLink {
@@ -45,6 +56,10 @@ interface RawPlanItem {
   articleGoal?: unknown;
   hubs?: unknown;
   publishMeta?: unknown;
+  threadsGoal?: unknown;
+  threadsFormat?: unknown;
+  threadsTopicTag?: unknown;
+  threadsReply?: unknown;
   date?: unknown;
   updated?: unknown;
   body?: unknown;
@@ -76,6 +91,10 @@ interface ExistingItemRow {
   article_goal: string | null;
   hubs: string;
   publish_meta_json: string;
+  threads_goal: string | null;
+  threads_format: string | null;
+  threads_topic_tag: string;
+  threads_reply: string;
   hook_title: string;
   cheat_sheet: string;
   related_item_id: string | null;
@@ -102,6 +121,10 @@ interface ExportItemRow {
   article_goal: string | null;
   hubs: string;
   publish_meta_json: string;
+  threads_goal: string | null;
+  threads_format: string | null;
+  threads_topic_tag: string;
+  threads_reply: string;
   date: string | null;
   body: string;
   notes: string;
@@ -239,7 +262,7 @@ export function importPlanJsIntoDb(
   const now = formatLocalIsoWithOffset();
 
   const existingStmt = studioDb.db.prepare(
-    `SELECT id, role, format, platform, article_goal, hubs, publish_meta_json, hook_title, cheat_sheet, related_item_id, reel_dir, created_at
+    `SELECT id, role, format, platform, article_goal, hubs, publish_meta_json, threads_goal, threads_format, threads_topic_tag, threads_reply, hook_title, cheat_sheet, related_item_id, reel_dir, created_at
      FROM content_items WHERE id = ?`,
   );
 
@@ -254,10 +277,11 @@ export function importPlanJsIntoDb(
 
   const upsertItemStmt = studioDb.db.prepare(`
     INSERT INTO content_items (
-      id, topic_id, type, title, status, role, format, platform, article_goal, hubs, publish_meta_json, date,
+      id, topic_id, type, title, status, role, format, platform, article_goal, hubs, publish_meta_json,
+      threads_goal, threads_format, threads_topic_tag, threads_reply, date,
       body, notes, hook_title, cheat_sheet, links_json,
       related_item_id, reel_dir, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       topic_id = excluded.topic_id,
       type = excluded.type,
@@ -269,6 +293,10 @@ export function importPlanJsIntoDb(
       article_goal = excluded.article_goal,
       hubs = excluded.hubs,
       publish_meta_json = excluded.publish_meta_json,
+      threads_goal = excluded.threads_goal,
+      threads_format = excluded.threads_format,
+      threads_topic_tag = excluded.threads_topic_tag,
+      threads_reply = excluded.threads_reply,
       date = excluded.date,
       body = excluded.body,
       notes = excluded.notes,
@@ -310,9 +338,11 @@ export function importPlanJsIntoDb(
             ? (rawItem.type as ContentType)
             : itemId.startsWith("reel-")
               ? "reel"
-              : itemId.startsWith("article-") || itemId.startsWith("habr-") || itemId.startsWith("vc-")
-                ? "article"
-                : "tg";
+              : itemId.startsWith("threads-")
+                ? "threads"
+                : itemId.startsWith("article-") || itemId.startsWith("habr-") || itemId.startsWith("vc-")
+                  ? "article"
+                  : "tg";
 
         const status: ContentStatus =
           typeof rawItem.status === "string" && VALID_STATUSES.has(rawItem.status as ContentStatus)
@@ -365,6 +395,32 @@ export function importPlanJsIntoDb(
             ? JSON.stringify(rawItem.publishMeta)
             : existing?.publish_meta_json || "";
 
+        const threadsGoal: ThreadsGoal | null =
+          type === "threads"
+            ? (typeof rawItem.threadsGoal === "string" &&
+                VALID_THREADS_GOALS.has(rawItem.threadsGoal as ThreadsGoal)
+                ? (rawItem.threadsGoal as ThreadsGoal)
+                : (existing?.threads_goal as ThreadsGoal | null) ?? "reach")
+            : null;
+
+        const threadsFormat: ThreadsFormat | null =
+          type === "threads"
+            ? (typeof rawItem.threadsFormat === "string" &&
+                VALID_THREADS_FORMATS.has(rawItem.threadsFormat as ThreadsFormat)
+                ? (rawItem.threadsFormat as ThreadsFormat)
+                : (existing?.threads_format as ThreadsFormat | null) ?? "single")
+            : null;
+
+        const threadsTopicTag =
+          typeof rawItem.threadsTopicTag === "string" && rawItem.threadsTopicTag.trim().length > 0
+            ? rawItem.threadsTopicTag.trim()
+            : existing?.threads_topic_tag || "";
+
+        const threadsReply =
+          typeof rawItem.threadsReply === "string" && rawItem.threadsReply.trim().length > 0
+            ? rawItem.threadsReply
+            : existing?.threads_reply || "";
+
         const extractedHook = extractHookTitle(notes, rawItem.hookTitle);
         const hookTitle = extractedHook || existing?.hook_title || "";
 
@@ -395,6 +451,10 @@ export function importPlanJsIntoDb(
           articleGoal,
           hubs,
           publishMetaJson,
+          threadsGoal,
+          threadsFormat,
+          threadsTopicTag,
+          threadsReply,
           date,
           body,
           notes,
@@ -429,7 +489,8 @@ export function exportDbToPlanJs(
 
   const items = studioDb.db
     .prepare(
-      `SELECT id, topic_id, type, title, status, role, format, platform, article_goal, hubs, publish_meta_json, date,
+      `SELECT id, topic_id, type, title, status, role, format, platform, article_goal, hubs, publish_meta_json,
+              threads_goal, threads_format, threads_topic_tag, threads_reply, date,
               body, notes, hook_title, cheat_sheet, links_json,
               related_item_id, reel_dir, updated_at
        FROM content_items
@@ -449,7 +510,7 @@ export function exportDbToPlanJs(
   const lines: string[] = [
     "// Контент-план. Источник правды — этот файл; синхронизируется с Cutdeck.",
     "// Страница index.html только отображает его (+ хранит твои отметки в браузере).",
-    '// Поля item: id, title, type: "reel" | "tg" | "article", status: idea|script|draft|filmed|edited|scheduled|published,',
+    '// Поля item: id, title, type: "reel" | "tg" | "article" | "threads", status: idea|script|draft|filmed|edited|scheduled|published,',
     '// date: "YYYY-MM-DD HH:MM" (план/факт публикации), updated: ISO, body: markdown, notes, links.',
     "window.PLAN = {",
     `  updated: ${JSON.stringify(nowIso)},`,
@@ -511,6 +572,18 @@ export function exportDbToPlanJs(
         } catch {
           // ignore malformed json
         }
+      }
+      if (item.threads_goal) {
+        lines.push(`          threadsGoal: ${JSON.stringify(item.threads_goal)},`);
+      }
+      if (item.threads_format) {
+        lines.push(`          threadsFormat: ${JSON.stringify(item.threads_format)},`);
+      }
+      if (item.threads_topic_tag) {
+        lines.push(`          threadsTopicTag: ${JSON.stringify(item.threads_topic_tag)},`);
+      }
+      if (item.threads_reply) {
+        lines.push(`          threadsReply: ${JSON.stringify(item.threads_reply)},`);
       }
       if (effectiveDate) {
         lines.push(`          date: ${JSON.stringify(effectiveDate)},`);

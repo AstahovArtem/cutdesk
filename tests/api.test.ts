@@ -1958,5 +1958,246 @@ describe("Cutdeck API Integration Tests", () => {
         fs.rmSync(spontTmpRoot, { recursive: true, force: true });
       }
     });
+
+    it("Threads channel: CRUD, Meta compliance checker, docs & AI pipelines (pipeline/hooks/refine/replies/repurpose)", async () => {
+      // 1. Default project has "threads" channel enabled
+      const projRes = await api<Array<{ id: string; enabledChannels: string[] }>>("/api/projects");
+      assert.equal(projRes.status, 200);
+      const defProj = projRes.data.find((p) => p.id === "default");
+      assert.ok(defProj?.enabledChannels.includes("threads"));
+
+      // 2. Settings docs exposes threadsStyle and pipeline exposes threadsAutoHumanize
+      const docsRes = await api<{ threadsStyle: string }>("/api/settings/docs");
+      assert.equal(docsRes.status, 200);
+      assert.ok(docsRes.data.threadsStyle.includes("Adam Mosseri"));
+
+      const pipePut = await api<{ threadsAutoHumanize?: boolean; threadsExtraPrompt?: string }>(
+        "/api/settings/pipeline",
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            threadsAutoHumanize: true,
+            threadsExtraPrompt: "Короткие живые фразы",
+          }),
+        },
+      );
+      assert.equal(pipePut.status, 200);
+      assert.equal(pipePut.data.threadsExtraPrompt, "Короткие живые фразы");
+
+      // 3. Create & update a Threads item
+      const createRes = await api<ContentItem>("/api/plan/items", {
+        method: "POST",
+        body: JSON.stringify({
+          title: "Почему ИИ-агенты ломают прод без тестов",
+          type: "threads",
+          topicId: "ai-dev",
+          status: "draft",
+          threadsGoal: "reach",
+          threadsFormat: "chain",
+          threadsTopicTag: "ИИ в разработке",
+          threadsReply: "А как вы тестируете код от агентов?",
+          notes: "Реальный случай: агент переписал контроллер без тестов.",
+          body: "Агент сдал фичу за 15 минут. На проде она упала через час.\n\n---\n\nПричина простая: не было автотестов на краевой кейс.",
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      const tid = createRes.data.id;
+      assert.equal(createRes.data.type, "threads");
+      assert.equal(createRes.data.threadsGoal, "reach");
+      assert.equal(createRes.data.threadsFormat, "chain");
+      assert.equal(createRes.data.threadsTopicTag, "ИИ в разработке");
+      assert.equal(createRes.data.funnelStage, "awareness");
+
+      // 4. Deterministic Threads compliance linter catches Meta violations
+      const badPost =
+        "Привет, друзья! Купите сейчас наш сервис со скидкой 30% #стартап #ии #бизнес. Напиши ДА в комменты! " +
+        "А".repeat(520);
+      const badLint = await api<LintResult>("/api/linter/check", {
+        method: "POST",
+        body: JSON.stringify({
+          text: badPost,
+          platform: "threads",
+          threadsGoal: "reach",
+          threadsFormat: "single",
+        }),
+      });
+      assert.equal(badLint.status, 200);
+      assert.equal(badLint.data.gatePassed, false);
+      const rules = new Set(badLint.data.findings.map((f) => f.rule));
+      assert.ok(rules.has("threads-char-limit"), "should flag >500 chars");
+      assert.ok(rules.has("threads-hashtag-spam"), "should flag multiple hashtags");
+      assert.ok(rules.has("threads-engagement-bait"), "should flag engagement bait");
+      assert.ok(rules.has("threads-hard-sell"), "should flag hard-sell in reach post");
+      assert.ok(rules.has("threads-weak-hook"), "should flag weak greeting hook");
+
+      // Clean native chain passes Threads compliance
+      const goodLint = await api<LintResult>("/api/linter/check", {
+        method: "POST",
+        body: JSON.stringify({
+          text: "Агент переписал контроллер за 10 минут и тихо удалил проверку прав.\n\n---\n\nС тех пор без автотеста на каждый PR ничего не мержу.",
+          platform: "threads",
+          threadsGoal: "reach",
+          threadsFormat: "chain",
+          threadsTopicTag: "ИИ в разработке",
+        }),
+      });
+      assert.equal(goodLint.status, 200);
+      assert.equal(goodLint.data.errors, 0);
+
+      // 5. Threads AI pipeline, hooks, refine, replies & repurpose endpoints
+      const pollJob = async (jobId: string) => {
+        for (let i = 0; i < 40; i++) {
+          const r = await api<{ status: string; resultText?: string | null; hooks?: unknown[]; threadsReplies?: unknown[] }>(
+            `/api/agent/jobs/${jobId}`,
+          );
+          if (r.data.status !== "running") return r.data;
+          await new Promise((res) => setTimeout(res, 50));
+        }
+        throw new Error(`Job ${jobId} timed out`);
+      };
+
+      const pipeStart = await api<{ job: { id: string } }>("/api/agent/threads-pipeline", {
+        method: "POST",
+        body: JSON.stringify({
+          itemId: tid,
+          threadsGoal: "trust",
+          threadsFormat: "single",
+          ideaText: "Агент сдал задачу, но сломал авторизацию.",
+        }),
+      });
+      assert.equal(pipeStart.status, 200);
+      const pipeDone = await pollJob(pipeStart.data.job.id);
+      assert.equal(pipeDone.status, "success");
+      assert.ok(pipeDone.resultText && pipeDone.resultText.length > 0);
+
+      const hooksStart = await api<{ job: { id: string } }>("/api/agent/threads-hooks", {
+        method: "POST",
+        body: JSON.stringify({ itemId: tid }),
+      });
+      assert.equal(hooksStart.status, 200);
+      const hooksDone = await pollJob(hooksStart.data.job.id);
+      assert.equal(hooksDone.status, "success");
+      assert.ok(Array.isArray(hooksDone.hooks) && hooksDone.hooks.length >= 1);
+
+      const refineStart = await api<{ job: { id: string } }>("/api/agent/threads-refine", {
+        method: "POST",
+        body: JSON.stringify({ itemId: tid, mode: "shorten" }),
+      });
+      assert.equal(refineStart.status, 200);
+      const refineDone = await pollJob(refineStart.data.job.id);
+      assert.equal(refineDone.status, "success");
+
+      const repliesStart = await api<{ job: { id: string } }>("/api/agent/threads-replies", {
+        method: "POST",
+        body: JSON.stringify({
+          projectId: "default",
+          targetPost: "Мне кажется, ИИ-кодинг убивает джунов. Что думаете?",
+        }),
+      });
+      assert.equal(repliesStart.status, 200);
+      const repliesDone = await pollJob(repliesStart.data.job.id);
+      assert.equal(repliesDone.status, "success");
+      assert.ok(Array.isArray(repliesDone.threadsReplies) && repliesDone.threadsReplies.length >= 1);
+
+      // Repurpose TG -> Threads
+      const repRes = await api<{ item: ContentItem; job: { id: string } }>("/api/agent/repurpose", {
+        method: "POST",
+        body: JSON.stringify({
+          itemId: tid,
+          targetType: "tg",
+        }),
+      });
+      assert.equal(repRes.status, 201);
+      assert.equal(repRes.data.item.type, "tg");
+      const repDone = await pollJob(repRes.data.job.id);
+      assert.equal(repDone.status, "success");
+    });
+
+    it("Source media streaming bakes QuickTime rotation metadata into upright MP4 preview", async () => {
+      const prevSettings = (await api<StudioSettings>("/api/settings")).data;
+      const tempReelsDir = path.join(tmpDir, "reels-rotation-preview");
+      const slug = "2026-12-13-rotated-preview";
+      const reelDir = path.join(tempReelsDir, slug);
+      fs.mkdirSync(reelDir, { recursive: true });
+
+      const rawMovPath = path.join(tmpDir, "IMG_ROT_RAW.MOV");
+      const movPath = path.join(reelDir, "IMG_ROT.MOV");
+      execFileSync(
+        "ffmpeg",
+        [
+          "-v", "error",
+          "-y",
+          "-f", "lavfi",
+          "-i", "color=c=blue:s=320x180:d=0.3:r=30",
+          "-f", "lavfi",
+          "-i", "anullsrc=r=48000:cl=mono",
+          "-t", "0.3",
+          "-c:v", "libx264",
+          "-pix_fmt", "yuv420p",
+          "-c:a", "aac",
+          rawMovPath,
+        ],
+        { stdio: "pipe" }
+      );
+      execFileSync(
+        "ffmpeg",
+        [
+          "-v", "error",
+          "-y",
+          "-display_rotation:v:0", "-90",
+          "-i", rawMovPath,
+          "-c", "copy",
+          movPath,
+        ],
+        { stdio: "pipe" }
+      );
+
+      await api("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({ reelsDir: tempReelsDir }),
+      });
+
+      try {
+        const res = await fetch(`${baseUrl}/api/reels/${slug}/media/source`);
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get("content-type"), "video/mp4");
+        const buf = Buffer.from(await res.arrayBuffer());
+        assert.ok(buf.length > 1000, "preview MP4 should be non-empty");
+
+        const previewPath = path.join(reelDir, ".work", "IMG_ROT", "source_preview.mp4");
+        assert.ok(fs.existsSync(previewPath), "source_preview.mp4 should be cached in .work");
+
+        const probeRaw = execFileSync(
+          "ffprobe",
+          [
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=codec_name,width,height:stream_side_data=rotation",
+            "-of", "json",
+            previewPath,
+          ],
+          { encoding: "utf8" }
+        );
+        const probe = JSON.parse(probeRaw) as {
+          streams: Array<{
+            codec_name: string;
+            width: number;
+            height: number;
+            side_data_list?: Array<{ rotation?: number }>;
+          }>;
+        };
+        const vs = probe.streams[0];
+        assert.equal(vs.codec_name, "h264");
+        assert.equal(vs.width, 180);
+        assert.equal(vs.height, 320);
+        const rotEntry = (vs.side_data_list ?? []).find((sd) => sd.rotation !== undefined);
+        assert.equal(rotEntry, undefined, "baked preview should have no rotation side data");
+      } finally {
+        await api("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify({ reelsDir: prevSettings.reelsDir }),
+        });
+      }
+    });
   });
 });

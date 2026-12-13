@@ -507,8 +507,143 @@ function formatTitleForReelPy(title: string): string {
   return title.replace(/\r\n/g, "\n").replace(/\n/g, "\\n");
 }
 
+interface SourceVideoProbe {
+  codecName: string;
+  width: number;
+  height: number;
+  rotation: number; // 0 | 90 | 180 | 270 (matches ffprobe rotation % 360)
+  isHdr: boolean;
+  audioCodec: string | null;
+}
+
+function normalizeRotation(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return 0;
+  const mod = ((Math.round(num) % 360) + 360) % 360;
+  if (mod === 90 || mod === 180 || mod === 270) return mod;
+  return 0;
+}
+
+function runProcessQuiet(
+  bin: string,
+  args: string[],
+  timeoutMs = 120_000
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, timeoutMs);
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (timedOut) {
+        reject(new Error(`${bin} timed out after ${timeoutMs}ms`));
+      } else if (code !== 0) {
+        reject(new Error(`${bin} exited with code ${code}: ${stderr.slice(-400)}`));
+      } else {
+        resolve({ stdout, stderr });
+      }
+    });
+  });
+}
+
+async function probeSourceVideo(filePath: string): Promise<SourceVideoProbe | null> {
+  try {
+    const { stdout } = await runProcessQuiet(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type,codec_name,color_transfer,width,height:stream_side_data=rotation",
+        "-of",
+        "json",
+        filePath,
+      ],
+      10_000
+    );
+    const parsed = JSON.parse(stdout) as {
+      streams?: Array<{
+        codec_type?: string;
+        codec_name?: string;
+        color_transfer?: string;
+        width?: number;
+        height?: number;
+        side_data_list?: Array<{ rotation?: number | string }>;
+      }>;
+    };
+    const streams = parsed.streams ?? [];
+    const vs = streams.find((s) => s.codec_type === "video");
+    if (!vs) return null;
+    const as = streams.find((s) => s.codec_type === "audio");
+    let rotation = 0;
+    for (const sd of vs.side_data_list ?? []) {
+      if (sd && sd.rotation !== undefined) {
+        rotation = normalizeRotation(sd.rotation);
+      }
+    }
+    const transfer = (vs.color_transfer ?? "").toLowerCase();
+    const isHdr = transfer === "arib-std-b67" || transfer === "smpte2084";
+    return {
+      codecName: (vs.codec_name ?? "").toLowerCase(),
+      width: Number(vs.width) || 0,
+      height: Number(vs.height) || 0,
+      rotation,
+      isHdr,
+      audioCodec: as?.codec_name ? as.codec_name.toLowerCase() : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function needsUprightPreview(info: SourceVideoProbe, filePath: string): boolean {
+  if (info.rotation !== 0) return true;
+  if (info.isHdr) return true;
+  if (info.codecName === "hevc" && path.extname(filePath).toLowerCase() === ".mov") {
+    return true;
+  }
+  return false;
+}
+
+function computeScaledDimensions(
+  width: number,
+  height: number,
+  maxLongSide = 960
+): { w: number; h: number } | null {
+  if (width <= 0 || height <= 0) return null;
+  const longSide = Math.max(width, height);
+  if (longSide <= maxLongSide) {
+    return {
+      w: Math.max(2, Math.floor(width / 2) * 2),
+      h: Math.max(2, Math.floor(height / 2) * 2),
+    };
+  }
+  const ratio = maxLongSide / longSide;
+  return {
+    w: Math.max(2, Math.round((width * ratio) / 2) * 2),
+    h: Math.max(2, Math.round((height * ratio) / 2) * 2),
+  };
+}
+
 export class ReelService {
   private readonly jobEmitters = new Map<string, EventEmitter>();
+  private readonly sourceProbeCache = new Map<string, SourceVideoProbe | null>();
+  private readonly sourcePreviewInFlight = new Map<string, Promise<ResolvedMediaFile>>();
 
   constructor(
     private readonly studioDb: StudioDb,
@@ -1196,6 +1331,8 @@ export class ReelService {
       copyFileSafe(srcPath, destPath);
     }
 
+    void this.warmSourcePreview(destPath);
+
     if (linkedItem) {
       this.linkItemAfterImport(linkedItem, targetSlug);
     } else if (input.spontaneous) {
@@ -1239,6 +1376,7 @@ export class ReelService {
 
     const destPath = path.join(targetDir, finalName);
     moveFileSafe(tempFilePath, destPath);
+    void this.warmSourcePreview(destPath);
 
     if (linkedItem) {
       this.linkItemAfterImport(linkedItem, targetSlug);
@@ -2565,5 +2703,260 @@ export class ReelService {
       mimeType: mimeForFile(verifiedPath),
       fileName: path.basename(verifiedPath),
     };
+  }
+
+  private async getCachedSourceProbe(
+    filePath: string,
+    stat: fs.Stats
+  ): Promise<SourceVideoProbe | null> {
+    const cacheKey = `${filePath}:${stat.size}:${stat.mtimeMs}`;
+    if (this.sourceProbeCache.has(cacheKey)) {
+      return this.sourceProbeCache.get(cacheKey) ?? null;
+    }
+    const info = await probeSourceVideo(filePath);
+    if (this.sourceProbeCache.size > 200) {
+      this.sourceProbeCache.clear();
+    }
+    this.sourceProbeCache.set(cacheKey, info);
+    return info;
+  }
+
+  private async buildUprightSourcePreview(
+    srcPath: string,
+    previewPath: string,
+    info: SourceVideoProbe
+  ): Promise<void> {
+    const previewDir = path.dirname(previewPath);
+    fs.mkdirSync(previewDir, { recursive: true });
+    const tmpPath = path.join(
+      previewDir,
+      `.source_preview.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.mp4`
+    );
+
+    const audioArgs =
+      info.audioCodec === "aac" ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "128k"];
+    const turnMap: Record<number, string> = {
+      0: "",
+      90: ",transpose=cclock",
+      180: ",hflip,vflip",
+      270: ",transpose=clock",
+    };
+    const turn = turnMap[info.rotation] ?? "";
+    const dims = computeScaledDimensions(info.width, info.height, 960);
+
+    const attempts: string[][] = [];
+    if (info.isHdr) {
+      const vtScale = dims
+        ? `scale_vt=w=${dims.w}:h=${dims.h}:color_matrix=bt709:color_primaries=bt709:color_transfer=bt709`
+        : "scale_vt=color_matrix=bt709:color_primaries=bt709:color_transfer=bt709";
+      attempts.push([
+        "-v",
+        "error",
+        "-y",
+        "-display_rotation:v:0",
+        "0",
+        "-noautorotate",
+        "-hwaccel",
+        "videotoolbox",
+        "-hwaccel_output_format",
+        "videotoolbox_vld",
+        "-i",
+        srcPath,
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-vf",
+        `${vtScale},hwdownload,format=p010le${turn},format=yuv420p`,
+        "-c:v",
+        "h264_videotoolbox",
+        "-b:v",
+        "1800k",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-colorspace",
+        "bt709",
+        ...audioArgs,
+        "-movflags",
+        "+faststart",
+        tmpPath,
+      ]);
+    } else {
+      const sdrScale =
+        "scale=w=if(gt(iw\\,ih)\\,min(960\\,iw)\\,-2):h=if(gt(iw\\,ih)\\,-2\\,min(960\\,ih)),format=yuv420p";
+      attempts.push([
+        "-v",
+        "error",
+        "-y",
+        "-i",
+        srcPath,
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-vf",
+        sdrScale,
+        "-c:v",
+        "h264_videotoolbox",
+        "-b:v",
+        "1800k",
+        ...audioArgs,
+        "-movflags",
+        "+faststart",
+        tmpPath,
+      ]);
+    }
+
+    // Software fallback (works even if VideoToolbox is unavailable)
+    attempts.push([
+      "-v",
+      "error",
+      "-y",
+      "-i",
+      srcPath,
+      "-map",
+      "0:v:0",
+      "-map",
+      "0:a:0?",
+      "-vf",
+      "scale=w=if(gt(iw\\,ih)\\,min(960\\,iw)\\,-2):h=if(gt(iw\\,ih)\\,-2\\,min(960\\,ih)),format=yuv420p",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "veryfast",
+      "-crf",
+      "24",
+      ...audioArgs,
+      "-movflags",
+      "+faststart",
+      tmpPath,
+    ]);
+
+    let lastErr: unknown = null;
+    try {
+      for (const args of attempts) {
+        try {
+          await runProcessQuiet("ffmpeg", args, 180_000);
+          if (fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
+            fs.renameSync(tmpPath, previewPath);
+            return;
+          }
+        } catch (err) {
+          lastErr = err;
+          if (fs.existsSync(tmpPath)) {
+            try {
+              fs.unlinkSync(tmpPath);
+            } catch {
+              // ignore cleanup errors
+            }
+          }
+        }
+      }
+      throw lastErr ?? new Error("ffmpeg failed to generate source preview");
+    } finally {
+      if (fs.existsSync(tmpPath)) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+    }
+  }
+
+  private async resolveSourcePreviewFile(
+    media: ResolvedMediaFile
+  ): Promise<ResolvedMediaFile> {
+    let srcStat: fs.Stats;
+    try {
+      srcStat = fs.statSync(media.filePath);
+    } catch {
+      return media;
+    }
+
+    const info = await this.getCachedSourceProbe(media.filePath, srcStat);
+    if (!info || !needsUprightPreview(info, media.filePath)) {
+      return media;
+    }
+
+    const stem = path.parse(media.filePath).name;
+    const previewPath = path.join(
+      path.dirname(media.filePath),
+      ".work",
+      stem,
+      "source_preview.mp4"
+    );
+
+    try {
+      if (fs.existsSync(previewPath)) {
+        const previewStat = fs.statSync(previewPath);
+        if (previewStat.size > 0 && previewStat.mtimeMs >= srcStat.mtimeMs) {
+          return {
+            filePath: previewPath,
+            mimeType: "video/mp4",
+            fileName: path.basename(previewPath),
+          };
+        }
+      }
+    } catch {
+      // fall through to regenerate
+    }
+
+    const existingPromise = this.sourcePreviewInFlight.get(media.filePath);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const buildPromise = (async (): Promise<ResolvedMediaFile> => {
+      try {
+        await this.buildUprightSourcePreview(media.filePath, previewPath, info);
+        return {
+          filePath: previewPath,
+          mimeType: "video/mp4",
+          fileName: path.basename(previewPath),
+        };
+      } catch {
+        // Fallback to raw source if transcoding fails
+        return media;
+      } finally {
+        this.sourcePreviewInFlight.delete(media.filePath);
+      }
+    })();
+
+    this.sourcePreviewInFlight.set(media.filePath, buildPromise);
+    return buildPromise;
+  }
+
+  private async warmSourcePreview(filePath: string): Promise<void> {
+    try {
+      await this.resolveSourcePreviewFile({
+        filePath,
+        mimeType: mimeForFile(filePath),
+        fileName: path.basename(filePath),
+      });
+    } catch {
+      // Background pre-warm is best-effort
+    }
+  }
+
+  async resolveMediaFileForStreaming(
+    slug: string,
+    kind:
+      | "output"
+      | "source"
+      | "cover"
+      | "sheet"
+      | "source_sheet"
+      | "revision"
+      | "overlay",
+    fileName?: string
+  ): Promise<ResolvedMediaFile> {
+    const media = this.resolveMediaFile(slug, kind, fileName);
+    if (kind !== "source") {
+      return media;
+    }
+    return this.resolveSourcePreviewFile(media);
   }
 }

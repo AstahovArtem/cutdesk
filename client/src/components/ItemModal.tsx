@@ -13,6 +13,8 @@ import type {
   ReelFormat,
   ReelGoal,
   TgPostRole,
+  ThreadsFormat,
+  ThreadsGoal,
   Topic,
   UpdateContentItemInput,
 } from "@studio/shared";
@@ -27,6 +29,8 @@ import {
   REEL_FORMAT_LABELS,
   REEL_GOAL_LABELS,
   TG_ROLE_LABELS,
+  THREADS_FORMAT_LABELS,
+  THREADS_GOAL_LABELS,
 } from "@studio/shared";
 import { Plus, Trash2, X } from "lucide-react";
 
@@ -62,6 +66,15 @@ const REEL_GOALS: ReelGoal[] = ["reach", "trust", "convert"];
 const TG_ROLES: TgPostRole[] = ["for_you", "diary"];
 const ARTICLE_PLATFORMS: ArticlePlatform[] = ["vc", "habr"];
 const ARTICLE_GOALS: ArticleGoal[] = ["useful", "case", "native_promo"];
+const THREADS_GOALS: ThreadsGoal[] = ["reach", "trust", "convert"];
+const THREADS_FORMATS: ThreadsFormat[] = [
+  "single",
+  "chain",
+  "take",
+  "question",
+  "build_in_public",
+  "long_note",
+];
 const FUNNEL_STAGES: FunnelStage[] = ["awareness", "trust", "conversion"];
 const DEFAULT_SERIES_PRESETS = [
   "Закулисье",
@@ -73,7 +86,7 @@ export function ItemModal({
   open,
   item,
   projectId,
-  enabledChannels = ["tg", "reel", "article"],
+  enabledChannels = ["tg", "threads", "reel", "article"],
   seriesPresets,
   campaigns = [],
   defaultDate,
@@ -105,6 +118,9 @@ export function ItemModal({
   const [platform, setPlatform] = useState<ArticlePlatform>("vc");
   const [articleGoal, setArticleGoal] = useState<ArticleGoal>("case");
   const [hubs, setHubs] = useState("");
+  const [threadsGoal, setThreadsGoal] = useState<ThreadsGoal>("reach");
+  const [threadsFormat, setThreadsFormat] = useState<ThreadsFormat>("single");
+  const [threadsTopicTag, setThreadsTopicTag] = useState("");
   const [datePart, setDatePart] = useState("");
   const [timePart, setTimePart] = useState("");
   const [relatedItemId, setRelatedItemId] = useState("");
@@ -138,6 +154,9 @@ export function ItemModal({
       setPlatform(item.platform ?? "vc");
       setArticleGoal(item.articleGoal ?? "case");
       setHubs(item.hubs ?? "");
+      setThreadsGoal(item.threadsGoal ?? "reach");
+      setThreadsFormat(item.threadsFormat ?? "single");
+      setThreadsTopicTag(item.threadsTopicTag ?? "");
       const rawDate = item.date?.trim() || "";
       const [d = "", t = ""] = rawDate.split(" ");
       setDatePart(d);
@@ -167,6 +186,9 @@ export function ItemModal({
       setPlatform("vc");
       setArticleGoal("case");
       setHubs("");
+      setThreadsGoal("reach");
+      setThreadsFormat("single");
+      setThreadsTopicTag("");
       setDatePart(defaultDate ?? "");
       setTimePart(defaultDate && defaultType === "tg" ? "10:00" : "");
       setRelatedItemId("");
@@ -222,6 +244,9 @@ export function ItemModal({
       platform: type === "article" ? platform : null,
       articleGoal: type === "article" ? articleGoal : null,
       hubs: type === "article" ? hubs.trim() : "",
+      threadsGoal: type === "threads" ? threadsGoal : null,
+      threadsFormat: type === "threads" ? threadsFormat : null,
+      threadsTopicTag: type === "threads" ? threadsTopicTag.trim().slice(0, 50) : "",
       date: composedDate,
       relatedItemId: relatedItemId || null,
       hookTitle: hookTitle.trim(),
@@ -448,9 +473,11 @@ export function ItemModal({
               <label className="block text-xs font-medium text-slate-300 mb-1.5">
                 {type === "tg"
                   ? "Роль в канале"
-                  : type === "article"
-                    ? "Площадка статьи"
-                    : "Формат рилса"}
+                  : type === "threads"
+                    ? "Формат Threads"
+                    : type === "article"
+                      ? "Площадка статьи"
+                      : "Формат рилса"}
               </label>
               {type === "tg" ? (
                 <select
@@ -463,6 +490,19 @@ export function ItemModal({
                   {TG_ROLES.map((r) => (
                     <option key={r} value={r}>
                       {TG_ROLE_LABELS[r]}
+                    </option>
+                  ))}
+                </select>
+              ) : type === "threads" ? (
+                <select
+                  data-testid="item-threads-format-select"
+                  value={threadsFormat}
+                  onChange={(e) => setThreadsFormat(e.target.value as ThreadsFormat)}
+                  className="studio-input w-full px-3 py-2 text-sm"
+                >
+                  {THREADS_FORMATS.map((f) => (
+                    <option key={f} value={f}>
+                      {THREADS_FORMAT_LABELS[f]}
                     </option>
                   ))}
                 </select>
@@ -522,6 +562,43 @@ export function ItemModal({
               />
             </div>
           </div>
+
+          {/* Threads goal + topic tag */}
+          {type === "threads" && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  Цель в воронке Threads
+                </label>
+                <select
+                  data-testid="item-threads-goal-select"
+                  value={threadsGoal}
+                  onChange={(e) => setThreadsGoal(e.target.value as ThreadsGoal)}
+                  className="studio-input w-full px-3 py-2 text-sm"
+                >
+                  {THREADS_GOALS.map((g) => (
+                    <option key={g} value={g}>
+                      {THREADS_GOAL_LABELS[g]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  Тег темы (1 до 50 симв.)
+                </label>
+                <input
+                  data-testid="item-threads-tag-input"
+                  type="text"
+                  maxLength={50}
+                  value={threadsTopicTag}
+                  onChange={(e) => setThreadsTopicTag(e.target.value)}
+                  placeholder="ИИ в разработке"
+                  className="studio-input w-full px-3 py-2 text-sm"
+                />
+              </div>
+            </div>
+          )}
 
           {/* Article goal + hubs */}
           {type === "article" && (
@@ -619,7 +696,7 @@ export function ItemModal({
               <option value="">Без связки</option>
               {relatedCandidates.map((cand) => (
                 <option key={cand.id} value={cand.id}>
-                  [{cand.type === "tg" ? "ТГ" : cand.type === "article" ? (cand.platform === "habr" ? "Habr" : "VC.ru") : "Рилс"}] {cand.title}
+                  [{cand.type === "tg" ? "ТГ" : cand.type === "threads" ? "Threads" : cand.type === "article" ? (cand.platform === "habr" ? "Habr" : "VC.ru") : "Рилс"}] {cand.title}
                 </option>
               ))}
             </select>
@@ -660,7 +737,7 @@ export function ItemModal({
           {/* Body */}
           <div>
             <label className="block text-xs font-medium text-slate-300 mb-1.5">
-              {type === "tg" ? "Текст поста" : type === "article" ? "Текст статьи" : "Сценарий"}
+              {type === "tg" ? "Текст поста" : type === "threads" ? "Текст Threads" : type === "article" ? "Текст статьи" : "Сценарий"}
             </label>
             <textarea
               data-testid="item-body-input"

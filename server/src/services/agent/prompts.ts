@@ -5,11 +5,14 @@ import type {
   ChatScope,
   ReelConfig,
   ReelTranscript,
+  ThreadsFormat,
+  ThreadsGoal,
 } from "@studio/shared";
 
 export interface WorkspaceDocs {
   geminiMd: string;
   tgStyle: string;
+  threadsStyle?: string;
   articleStyle?: string;
   reelDirector: string;
   reelEditor: string;
@@ -518,6 +521,146 @@ export function buildArticlePrompt(
   return sections.join("\n\n");
 }
 
+export function buildThreadsPrompt(
+  action: string,
+  userMessage: string,
+  itemContext: Record<string, unknown> | undefined,
+  docs: WorkspaceDocs,
+): string {
+  const goal: ThreadsGoal =
+    itemContext?.threadsGoal === "trust" || itemContext?.threadsGoal === "convert"
+      ? (itemContext.threadsGoal as ThreadsGoal)
+      : "reach";
+  const format: ThreadsFormat =
+    typeof itemContext?.threadsFormat === "string" &&
+    ["single", "chain", "take", "question", "build_in_public", "long_note"].includes(
+      itemContext.threadsFormat,
+    )
+      ? (itemContext.threadsFormat as ThreadsFormat)
+      : "single";
+
+  const goalGuide =
+    goal === "reach"
+      ? "Цель поста: **Охват и дискуссия (55% сетки)** — 0% рекламы, 0% внешних ссылок, 0% продаж в лоб. Жиза разработчика/фаундера, острый тезис, рабочая дилемма или короткое наблюдение, на которое незнакомцу хочется ответить в комментариях."
+      : goal === "trust"
+        ? "Цель поста: **Доверие и закулисье (30% сетки, Build in Public 2.0)** — конкретная цифра, реальный компромисс, инсайт от клиента или честный факап без «успешного успеха». Продукты автора упоминаются только как живой контекст истории, без рекламных офферов."
+        : "Цель поста: **Продукт / мост в Telegram (15% сетки)** — основной пост даёт самостоятельную пользу через боль и конкретный результат (без лобовой рекламы и криков «купи»). Мягкий мост на Telegram-разбор или продукт выносится СТРОГО в 1-й свой комментарий (self-reply), а не в шапку поста.";
+
+  const formatGuideMap: Record<ThreadsFormat, string> = {
+    single:
+      "Формат: **Короткий пост (строго ≤ 480 символов, лимит Meta 500)**. 1 мысль, сильная 1-я строка (Truncation Hook до ~120 симв.), короткие мобильные абзацы по 1–2 предложения.",
+    chain:
+      "Формат: **Цепочка / тред (3–6 постов, КАЖДЫЙ пост строго ≤ 470 символов)**. Разделяй посты строкой `---`. Пост 1 — сильный крючок-конфликт (без «тред 👇»); посты 2..N-1 — по одной конкретной детали/шагу/цифре; последний пост — живой финал или вопрос коллегам.",
+    take:
+      "Формат: **Острый тезис (150–420 символов, строго ≤ 480)**. Чёткая, конструктивно спорная позиция по индустрии (IT/ИИ/стартапы) без токсичного rage bait — провоцирует содержательные ответы.",
+    question:
+      "Формат: **Вопрос / рабочая дилемма (120–360 символов, строго ≤ 480)**. Конкретный выбор из практики («A или B и почему?»), а не дежурный опросник.",
+    build_in_public:
+      "Формат: **Build in Public 2.0 (1 пост ≤ 480 символов или короткая цепочка 2–3 поста через `---`, каждый ≤ 470)**. Конкретный эпизод из стройки продукта: цифра, решение, разговор с клиентом или факап (без воды и без «День 47 делаю стартап»).",
+    long_note:
+      "Формат: **Лонгрид-вложение (Text Attachment)**. Сначала короткий вводный пост-крючок (строго ≤ 450 символов), затем строка-разделитель `===`, затем развёрнутый практический разбор (1200–4500 символов, лимит площадки 10 000).",
+  };
+
+  const threadsRules = [
+    "## Официальные правила Meta Threads и принципы топ-профессионалов (Mosseri, Buffer, Justin Welsh, Matt Navarra, Build in Public 2.0)",
+    "- **Лимит:** строго ≤ 500 символов на каждый пост (держи запас до ~470–480). В цепочке посты разделяются строкой `---`.",
+    "- **Один Topic Tag:** в Threads работает ровно 1 тематический тег (до 50 символов). НЕ вставляй гирлянды `#хэштегов` внутрь текста поста.",
+    "- **Жёсткий запрет Meta на Engagement Bait:** НИКАКИХ «напиши ДА / + в комменты», «поставь лайк если», «отметь 3 друзей», «подпишись чтобы забрать ссылку» (это режет охваты на 7–14 дней).",
+    "- **Никакой пустой рекламы в лоб:** в Threads продаёт открытый процесс и мышление. Основной пост — без внешних ссылок и рекламных прайсов; мягкий переход уходит в 1-й свой комментарий (`self-reply`).",
+    "- **Truncation Hook и мобильная вёрстка:** 1-я строка сразу в конфликт/факт/цифру (никаких «Привет, друзья, сегодня хочу рассказать...»); короткие абзацы по 1–2 предложения.",
+    "- **Диалоговость (принцип Моссери):** главный сигнал алгоритма — живые ответы и ветки дискуссии, а не пассивные лайки.",
+  ].join("\n");
+
+  let actionInstruction = "";
+  switch (action) {
+    case "draft_threads":
+      actionInstruction =
+        "Задача: напиши сильный нативный пост (или цепочку) для Threads строго в живом голосе автора с соблюдением лимита 500 символов на каждый пост.";
+      break;
+    case "humanize":
+      actionInstruction =
+        "Задача: очисти пост/цепочку для Threads от ИИ-штампов, канцелярита, длинных тире, рекламности, engagement bait и превышений лимита 500 символов. Сохрани все реальные факты, разделители `---` (если цепочка) и живой разговорный ритм.";
+      break;
+    default:
+      actionInstruction =
+        "Задача: помоги автору с постом, цепочкой или дискуссией в Threads (усиль первую строку, уложи в 500 символов, убери рекламность, сделай живее) строго в его голосе.";
+      break;
+  }
+
+  const sections: string[] = [
+    "Ты — редактор и стратег роста в Threads для разработчика и инди-фаундера.",
+    actionInstruction,
+    goalGuide,
+    formatGuideMap[format],
+    threadsRules,
+    ANTI_AI_CORE_RULES,
+  ];
+
+  const projectCtx = clipDoc(docs.projectContext, 3_500);
+  if (projectCtx) sections.push(projectCtx);
+
+  const campaignCtx = clipDoc(docs.campaignContext, 2_500);
+  if (campaignCtx) sections.push(campaignCtx);
+
+  const gemini = clipDoc(docs.geminiMd, 4_500);
+  if (gemini) sections.push(`## Контекст воркспейса (GEMINI.md)\n${gemini}`);
+
+  const authorMemory = clipDoc(docs.authorMemory, 4_000);
+  if (authorMemory) sections.push(authorMemory);
+
+  const threadsStyle = clipDoc(docs.threadsStyle, 11_000);
+  if (threadsStyle) {
+    sections.push(`## Редполитика и стратегия Threads (threads-style.md)\n${threadsStyle}`);
+  }
+
+  const ctxBlock = formatItemContext(itemContext);
+  if (ctxBlock) sections.push(ctxBlock);
+
+  sections.push(`## Запрос автора\n${userMessage.trim()}`);
+  return sections.join("\n\n");
+}
+
+export function buildThreadsRepliesPrompt(
+  targetPost: string,
+  extraGoal: string | undefined,
+  docs: WorkspaceDocs,
+): string {
+  const sections: string[] = [
+    "Ты — помощник автора по стратегии экспертного комментинга в Threads (принцип Адама Моссери и Мэтта Наварры: сильный ответ под чужим постом приносит переходы в профиль и целевых подписчиков).",
+    "ВАЖНО: НЕ вызывай инструменты и НЕ читай файлы — весь контекст уже здесь. Верни СТРОГО валидный JSON-массив из 3 вариантов ответа.",
+    [
+      "Правила сильного комментария в Threads:",
+      "- Каждый ответ строго до 350–450 символов (лимит Threads 500), читается за 3 секунды.",
+      "- НИКАКИХ пустых «Отличный пост!», «Согласен на 100%», «Подписывайтесь на мой канал» и рекламы своих продуктов в лоб.",
+      "- Все 3 варианта должны быть РАЗНЫМИ по углу:",
+      "  1) «Практический кейс» — короткое дополнение из реального опыта разработчика/фаундера с конкретной деталью.",
+      "  2) «Конструктивный контраст» — уважительный взгляд с другой стороны или скрытый нюанс, который запускает ветку ответов.",
+      "  3) «Точный вопрос-углубление» — короткая мысль + 1 живой вопрос автору/ветке, на который хочется ответить.",
+      "- Голос автора: спокойный разговорный русский, без длинных тире, без ИИ-штампов и канцелярита. Факты не выдумывай (опирайся только на контекст автора и чужой пост).",
+    ].join("\n"),
+    ANTI_AI_CORE_RULES,
+  ];
+
+  const projectCtx = clipDoc(docs.projectContext, 2_500);
+  if (projectCtx) sections.push(projectCtx);
+
+  const gemini = clipDoc(docs.geminiMd, 3_000);
+  if (gemini) sections.push(`## Контекст автора (GEMINI.md)\n${gemini}`);
+
+  const authorMemory = clipDoc(docs.authorMemory, 3_000);
+  if (authorMemory) sections.push(authorMemory);
+
+  sections.push(`## Чужой пост в Threads, на который нужно ответить\n${targetPost.trim()}`);
+  if (extraGoal?.trim()) {
+    sections.push(`## Пожелание автора к ответу\n${extraGoal.trim()}`);
+  }
+  sections.push(
+    'Верни ТОЛЬКО JSON-массив из 3 объектов (без пояснений до и после):\n[{"angle":"Практический кейс","reply":"готовый текст комментария до 420 символов","why":"почему зацепит читателей и даст клики в профиль"}]',
+  );
+
+  return sections.join("\n\n");
+}
+
 export function buildChatPrompt(
   scope: ChatScope,
   userMessage: string,
@@ -526,6 +669,9 @@ export function buildChatPrompt(
 ): string {
   if (scope === "tg") {
     return buildTgPrompt("chat", userMessage, itemContext, docs);
+  }
+  if (scope === "threads") {
+    return buildThreadsPrompt("chat", userMessage, itemContext, docs);
   }
   if (scope === "script") {
     return buildScriptPrompt("chat", userMessage, itemContext, docs);
@@ -536,14 +682,15 @@ export function buildChatPrompt(
 
   const scopeHeader: Record<ChatScope, string> = {
     inbox:
-      "Ты — контент-продюсер автора. Помогаешь разбирать сырые мысли и голосовые заметки на конкретные идеи для Telegram («Для вас» и «Дневник»), Instagram Reels и статей на Habr / VC.ru.",
+      "Ты — контент-продюсер автора. Помогаешь разбирать сырые мысли и голосовые заметки на конкретные идеи для Telegram («Для вас» и «Дневник»), Threads (живые посты, цепочки и Build in Public без прямой рекламы), Instagram Reels и статей на Habr / VC.ru.",
     plan:
-      "Ты — редактор контент-плана автора. Помогаешь планировать ритм 2–4 поста в неделю, связывать темы-папки, балансировать Telegram, Reels и статьи Habr/VC.ru, находить сильные углы.",
+      "Ты — редактор контент-плана автора. Помогаешь планировать ритм публикаций, связывать темы-папки, балансировать Telegram, Threads, Reels и статьи Habr/VC.ru, находить сильные углы.",
     montage:
       "Ты — монтажёр разговорных рилсов (скилл reel-editor). Помогаешь с настройками reel.json, исправлением субтитров, выбором хук-плашки, темпом склеек и звуком.",
     strategy:
-      "Ты — контент-стратег и главред проекта (методологии Джо Пулицци, Джастина Уэлша и Росса Симмондса). Помогаешь проектировать контент-воронки (Охват -> Доверие -> Конверсия), собирать цепочки по модели Hub & Spoke, выбирать каналы и оценивать метрики. Если пользователь просит собрать конкретную цепочку/план, кроме короткого объяснения добавь в конце ответа готовый JSON-блок ```json { \"title\": \"...\", \"objective\": \"...\", \"coreMessage\": \"...\", \"targetCta\": \"...\", \"steps\": [{\"order\": 1, \"title\": \"...\", \"type\": \"tg\"|\"reel\"|\"article\", \"funnelStage\": \"awareness\"|\"trust\"|\"conversion\", \"campaignRole\": \"hub\"|\"spoke\", \"dayOffset\": 0, \"summary\": \"...\", \"hookOrDraft\": \"...\", \"cta\": \"...\"}] } ```, чтобы пользователь мог добавить всю цепочку в План в 1 клик.",
+      "Ты — контент-стратег и главред проекта (методологии Джо Пулицци, Джастина Уэлша, Росса Симмондса и Адама Моссери для Threads). Помогаешь проектировать контент-воронки (Охват -> Доверие -> Конверсия), собирать цепочки по модели Hub & Spoke, выбирать каналы и оценивать метрики. Если пользователь просит собрать конкретную цепочку/план, кроме короткого объяснения добавь в конце ответа готовый JSON-блок ```json { \"title\": \"...\", \"objective\": \"...\", \"coreMessage\": \"...\", \"targetCta\": \"...\", \"steps\": [{\"order\": 1, \"title\": \"...\", \"type\": \"tg\"|\"threads\"|\"reel\"|\"article\", \"funnelStage\": \"awareness\"|\"trust\"|\"conversion\", \"campaignRole\": \"hub\"|\"spoke\", \"dayOffset\": 0, \"summary\": \"...\", \"hookOrDraft\": \"...\", \"cta\": \"...\"}] } ```, чтобы пользователь мог добавить всю цепочку в План в 1 клик.",
     tg: "",
+    threads: "",
     script: "",
     article: "",
   };

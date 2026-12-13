@@ -14,6 +14,8 @@ import type {
   ReelFormat,
   ReelGoal,
   TgPostRole,
+  ThreadsFormat,
+  ThreadsGoal,
   Topic,
 } from "@studio/shared";
 import { DEFAULT_PROJECT_ID } from "@studio/shared";
@@ -49,12 +51,21 @@ interface InboxRow {
   created_at: string;
 }
 
-const VALID_TYPES = new Set<ContentType>(["tg", "reel", "article"]);
+const VALID_TYPES = new Set<ContentType>(["tg", "reel", "article", "threads"]);
 const VALID_ROLES = new Set<TgPostRole>(["for_you", "diary"]);
 const VALID_REEL_GOALS = new Set<ReelGoal>(["reach", "trust", "convert"]);
 const VALID_FORMATS = new Set<ReelFormat>(["story", "contrast", "kitchen", "skit", "replica"]);
 const VALID_PLATFORMS = new Set<ArticlePlatform>(["habr", "vc"]);
 const VALID_ARTICLE_GOALS = new Set<ArticleGoal>(["useful", "case", "native_promo"]);
+const VALID_THREADS_GOALS = new Set<ThreadsGoal>(["reach", "trust", "convert"]);
+const VALID_THREADS_FORMATS = new Set<ThreadsFormat>([
+  "single",
+  "chain",
+  "take",
+  "question",
+  "build_in_public",
+  "long_note",
+]);
 const VALID_INBOX_STATUSES = new Set<InboxEntry["status"]>(["new", "processed", "archived"]);
 
 function httpError(statusCode: number, message: string): Error & { statusCode: number } {
@@ -155,6 +166,27 @@ function normalizeParsedIdea(
 
   const hubs = typeof obj.hubs === "string" ? obj.hubs.trim() : "";
 
+  const threadsGoal: ThreadsGoal | null =
+    type === "threads" &&
+    typeof obj.threadsGoal === "string" &&
+    VALID_THREADS_GOALS.has(obj.threadsGoal as ThreadsGoal)
+      ? (obj.threadsGoal as ThreadsGoal)
+      : type === "threads"
+        ? "reach"
+        : null;
+
+  const threadsFormat: ThreadsFormat | null =
+    type === "threads" &&
+    typeof obj.threadsFormat === "string" &&
+    VALID_THREADS_FORMATS.has(obj.threadsFormat as ThreadsFormat)
+      ? (obj.threadsFormat as ThreadsFormat)
+      : type === "threads"
+        ? "single"
+        : null;
+
+  const threadsTopicTag =
+    typeof obj.threadsTopicTag === "string" ? obj.threadsTopicTag.trim().slice(0, 50) : "";
+
   const summary = typeof obj.summary === "string" ? obj.summary.trim() : "";
   const draftOrHook = typeof obj.draftOrHook === "string" ? obj.draftOrHook.trim() : "";
   const notes = typeof obj.notes === "string" ? obj.notes.trim() : undefined;
@@ -178,6 +210,9 @@ function normalizeParsedIdea(
     platform,
     articleGoal,
     hubs: hubs || undefined,
+    threadsGoal,
+    threadsFormat,
+    threadsTopicTag: threadsTopicTag || undefined,
     summary,
     draftOrHook,
     notes,
@@ -425,8 +460,8 @@ export class InboxService {
 
     const prompt = [
       "ВАЖНО: НЕ вызывай никаких инструментов и НЕ читай файлы — вся нужная информация уже передана ниже. Сразу верни JSON.",
-      "Разбери сырую голосовую/текстовую заметку автора на 2–3 связанные идеи-ветки для контента (Telegram-пост, Instagram Reels и, если тема тянет на глубокий разбор или кейс, статью для Habr или VC.ru).",
-      "КРИТИЧЕСКИ ВАЖНО: Reels НЕ должен быть сокращённым пересказом Telegram-поста! Telegram берёт глубину, цифры и архитектуру. Reels берёт ОДИН острый конфликт, жизу, дилемму или визуальную демонстрацию. Статья (type=\"article\") берёт системный технический разбор (platform=\"habr\") или бизнес-кейс с экономикой (platform=\"vc\").",
+      "Разбери сырую голосовую/текстовую заметку автора на 2–4 связанные идеи-ветки для контента (Telegram-пост, Threads, Instagram Reels и, если тема тянет на глубокий разбор или кейс, статью для Habr или VC.ru).",
+      "КРИТИЧЕСКИ ВАЖНО: каждый канал играет свою роль! Telegram берёт глубину, цифры и архитектуру. Threads берёт живой разговор, острую позицию, короткий Build-in-Public или цепочку на 3–5 постов по ≤500 знаков (без прямой рекламы в лоб!). Reels берёт ОДИН острый конфликт, жизу, дилемму или визуальную демонстрацию. Статья (type=\"article\") берёт системный технический разбор (platform=\"habr\") или бизнес-кейс с экономикой (platform=\"vc\").",
       "Пиши живым языком без канцелярита, длинных тире (используй дефис -), без кликбейта и без формул вроде «не просто X, а Y».",
       "Для Telegram различай role:",
       '- "for_you": самодостаточный опорный пост-разбор под ленту Telegram «Для вас» (понятен незнакомцу).',
@@ -436,6 +471,7 @@ export class InboxService {
       '- "trust" (30% — Доверие и комменты): острая тех-дилемма, спорный тезис или показ кухни (экран + лицо).',
       '- "convert" (10% — Продукт и переход в ТГ): живой показ продукта/инструмента автора с кодовым словом или мостом к посту в ТГ.',
       "Для Reels также указывай format (story | contrast | kitchen | skit | replica) и короткое название серии series (например «Стартап по вечерам», «ИИ-агенты в бою», «IT-жиза»).",
+      "Для Threads (type=\"threads\") применяй воронку «продажи без продаж» 55/30/15: threadsGoal (reach = 55% Охват/дискуссия без рекламы, trust = 30% Build-in-Public/закулисье, convert = 15% продукт + мягкий мост в 1-м комменте), threadsFormat (single | chain | take | question | build_in_public | long_note) и 1 короткий threadsTopicTag (до 50 символов).",
       "",
       "Доступные topicId:",
       topicsDesc || '- "work": 🧠 Работа и мысли',
@@ -450,7 +486,7 @@ export class InboxService {
       `[`,
       `  {`,
       `    "title": "Короткий живой заголовок",`,
-      `    "type": "tg" | "reel" | "article",`,
+      `    "type": "tg" | "reel" | "article" | "threads",`,
       `    "topicId": "один из доступных topicId",`,
       `    "role": "for_you" | "diary" | null,`,
       `    "reelGoal": "reach" | "trust" | "convert" | null,`,
@@ -459,10 +495,13 @@ export class InboxService {
       `    "platform": "habr" | "vc" | null,`,
       `    "articleGoal": "useful" | "case" | "native_promo" | null,`,
       `    "hubs": "Хабы Habr или подсайт VC.ru (если статья)",`,
-      `    "summary": "О чём пост/рилс/статья и какой угол подачи в 1-2 предложениях",`,
-      `    "draftOrHook": "Первые 2-3 секунды (сильный заход) и ключевые тезисы",`,
+      `    "threadsGoal": "reach" | "trust" | "convert" | null,`,
+      `    "threadsFormat": "single" | "chain" | "take" | "question" | "build_in_public" | "long_note" | null,`,
+      `    "threadsTopicTag": "1 короткий тег Threads до 50 символов (если threads)",`,
+      `    "summary": "О чём пост/рилс/статья/тред и какой угол подачи в 1-2 предложениях",`,
+      `    "draftOrHook": "Первые 2-3 секунды или первая строка-крючок и ключевые тезисы",`,
       `    "notes": "Что показать в кадре / какие скриншоты приложить / какие факты уточнить",`,
-      `    "pairWith": "tg" | "reel" | "article" | null`,
+      `    "pairWith": "tg" | "reel" | "article" | "threads" | null`,
       `  }`,
       `]`,
     ].join("\n");
@@ -588,6 +627,24 @@ export class InboxService {
             ? (idea.articleGoal ?? "case")
             : null,
       hubs: overrides?.hubs ?? idea.hubs ?? "",
+      threadsGoal:
+        overrides?.threadsGoal !== undefined
+          ? overrides.threadsGoal
+          : type === "threads"
+            ? (idea.threadsGoal ?? "reach")
+            : null,
+      threadsFormat:
+        overrides?.threadsFormat !== undefined
+          ? overrides.threadsFormat
+          : type === "threads"
+            ? (idea.threadsFormat ?? "single")
+            : null,
+      threadsTopicTag:
+        overrides?.threadsTopicTag !== undefined
+          ? overrides.threadsTopicTag
+          : type === "threads"
+            ? (idea.threadsTopicTag ?? "")
+            : "",
       date: overrides?.date ?? null,
       body:
         overrides?.body !== undefined

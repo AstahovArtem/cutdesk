@@ -6,6 +6,7 @@ import type {
   ProviderStatus,
 } from "@studio/shared";
 import {
+  AtSign,
   BookOpen,
   CalendarDays,
   Check,
@@ -27,6 +28,7 @@ export type StudioTab =
   | "inbox"
   | "plan"
   | "tg"
+  | "threads"
   | "reels"
   | "articles"
   | "settings";
@@ -36,6 +38,7 @@ export interface SidebarCounts {
   inbox: number;
   plan: number;
   tg: number;
+  threads: number;
   reels: number;
   articles: number;
 }
@@ -75,6 +78,7 @@ const CHANNEL_NAV_ITEMS: Array<{
   countKey: keyof SidebarCounts;
 }> = [
   { id: "tg", channel: "tg", label: "Telegram", icon: Send, countKey: "tg" },
+  { id: "threads", channel: "threads", label: "Threads", icon: AtSign, countKey: "threads" },
   { id: "reels", channel: "reel", label: "Reels", icon: Clapperboard, countKey: "reels" },
   { id: "articles", channel: "article", label: "Статьи", icon: BookOpen, countKey: "articles" },
 ];
@@ -109,7 +113,7 @@ export function Sidebar({
     return () => document.removeEventListener("mousedown", onDocClick);
   }, [switcherOpen]);
 
-  const enabledChannels = activeProject?.enabledChannels ?? ["tg", "reel", "article"];
+  const enabledChannels = activeProject?.enabledChannels ?? ["tg", "threads", "reel", "article"];
   const visibleChannels = CHANNEL_NAV_ITEMS.filter((item) =>
     enabledChannels.includes(item.channel),
   );

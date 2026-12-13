@@ -38,8 +38,8 @@ CREATE TABLE IF NOT EXISTS projects (
   audience TEXT NOT NULL DEFAULT '',
   content_tilt TEXT NOT NULL DEFAULT '',
   tone_of_voice TEXT NOT NULL DEFAULT '',
-  enabled_channels_json TEXT NOT NULL DEFAULT '["tg","reel","article"]',
-  channel_roles_json TEXT NOT NULL DEFAULT '{"reel":"awareness","article":"awareness","tg":"trust"}',
+  enabled_channels_json TEXT NOT NULL DEFAULT '["tg","reel","article","threads"]',
+  channel_roles_json TEXT NOT NULL DEFAULT '{"reel":"awareness","threads":"awareness","article":"awareness","tg":"trust"}',
   cadence_json TEXT NOT NULL DEFAULT '{"tg":{"days":[1,3,5],"time":"10:00"}}',
   settings_json TEXT NOT NULL DEFAULT '{}',
   is_archived INTEGER NOT NULL DEFAULT 0,
@@ -337,6 +337,18 @@ export function initDatabase(dbPath?: string, workspaceRoot?: string): StudioDb 
   if (!itemCols.has("in_plan")) {
     db.exec("ALTER TABLE content_items ADD COLUMN in_plan INTEGER NOT NULL DEFAULT 1;");
   }
+  if (!itemCols.has("threads_goal")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN threads_goal TEXT;");
+  }
+  if (!itemCols.has("threads_format")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN threads_format TEXT;");
+  }
+  if (!itemCols.has("threads_topic_tag")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN threads_topic_tag TEXT NOT NULL DEFAULT '';");
+  }
+  if (!itemCols.has("threads_reply")) {
+    db.exec("ALTER TABLE content_items ADD COLUMN threads_reply TEXT NOT NULL DEFAULT '';");
+  }
 
   const topicCols = new Set(
     (
@@ -420,13 +432,44 @@ export function initDatabase(dbPath?: string, workspaceRoot?: string): StudioDb 
       "",
       "",
       "",
-      JSON.stringify(["tg", "reel", "article"]),
-      JSON.stringify({ reel: "awareness", article: "awareness", tg: "trust" }),
+      JSON.stringify(["tg", "reel", "article", "threads"]),
+      JSON.stringify({ reel: "awareness", threads: "awareness", article: "awareness", tg: "trust" }),
       JSON.stringify({ tg: { days: [1, 3, 5], time: "10:00" } }),
       JSON.stringify({}),
       now,
       now,
     );
+  }
+
+  // One-time idempotent migration: enable Threads on the existing default project
+  const threadsMigrated = db
+    .prepare("SELECT value FROM settings WHERE key = '_meta.threadsChannelAdded'")
+    .get() as { value: string } | undefined;
+  if (!threadsMigrated) {
+    const defProj = db
+      .prepare("SELECT id, enabled_channels_json, channel_roles_json FROM projects WHERE id = 'default'")
+      .get() as { id: string; enabled_channels_json: string; channel_roles_json: string } | undefined;
+    const now = new Date().toISOString();
+    if (defProj) {
+      try {
+        const ch = JSON.parse(defProj.enabled_channels_json || "[]");
+        const roles = JSON.parse(defProj.channel_roles_json || "{}");
+        if (Array.isArray(ch) && !ch.includes("threads")) {
+          ch.push("threads");
+          if (roles && typeof roles === "object" && !roles.threads) {
+            roles.threads = "awareness";
+          }
+          db.prepare(
+            "UPDATE projects SET enabled_channels_json = ?, channel_roles_json = ?, updated_at = ? WHERE id = 'default'",
+          ).run(JSON.stringify(ch), JSON.stringify(roles), now);
+        }
+      } catch {
+        // ignore malformed json
+      }
+    }
+    db.prepare(
+      "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('_meta.threadsChannelAdded', '1', ?)",
+    ).run(now);
   }
 
   // Backfill unified funnel_stage from legacy channel-specific fields
@@ -436,6 +479,9 @@ export function initDatabase(dbPath?: string, workspaceRoot?: string): StudioDb 
       WHEN type = 'reel' AND reel_goal = 'convert' THEN 'conversion'
       WHEN type = 'reel' AND reel_goal = 'trust' THEN 'trust'
       WHEN type = 'reel' THEN 'awareness'
+      WHEN type = 'threads' AND threads_goal = 'convert' THEN 'conversion'
+      WHEN type = 'threads' AND threads_goal = 'trust' THEN 'trust'
+      WHEN type = 'threads' THEN 'awareness'
       WHEN type = 'article' AND article_goal = 'native_promo' THEN 'conversion'
       WHEN type = 'article' AND article_goal = 'case' THEN 'trust'
       WHEN type = 'article' THEN 'awareness'

@@ -20,7 +20,7 @@ import {
   Wand2,
 } from "lucide-react";
 import { api } from "../api/client";
-import { FormatBadge, RoleBadge, TypeBadge } from "../components/StatusBadge";
+import { FormatBadge, RoleBadge, ThreadsGoalBadge, TypeBadge } from "../components/StatusBadge";
 
 interface InboxPageProps {
   projectId: string;
@@ -421,6 +421,9 @@ export function InboxPage({
         platform: idea.type === "article" ? idea.platform ?? "vc" : null,
         articleGoal: idea.type === "article" ? idea.articleGoal ?? "case" : null,
         hubs: idea.type === "article" ? idea.hubs ?? "" : "",
+        threadsGoal: idea.type === "threads" ? idea.threadsGoal ?? "reach" : null,
+        threadsFormat: idea.type === "threads" ? idea.threadsFormat ?? "single" : null,
+        threadsTopicTag: idea.type === "threads" ? idea.threadsTopicTag ?? "" : "",
         body: idea.draftOrHook || "",
         notes: [idea.summary, idea.notes].filter(Boolean).join("\n\n"),
       });
@@ -614,6 +617,7 @@ export function InboxPage({
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <TypeBadge type={idea.type} platform={idea.platform} />
                         {idea.type === "tg" && <RoleBadge role={idea.role} />}
+                        {idea.type === "threads" && <ThreadsGoalBadge goal={idea.threadsGoal} />}
                         {idea.type === "reel" && idea.reelGoal && (
                           <span
                             className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[10.5px] font-medium border ${REEL_GOAL_PILL_STYLES[idea.reelGoal]}`}

@@ -20,6 +20,7 @@ const SETTING_KEYS: ReadonlyArray<keyof StudioSettings> = [
   "lintScriptPath",
   "geminiMdPath",
   "tgStylePath",
+  "threadsStylePath",
   "articleStylePath",
   "reelDirectorPath",
   "reelEditorPath",
@@ -46,6 +47,7 @@ const DERIVED_PATH_KEYS: ReadonlyArray<keyof StudioSettings> = [
   "lintScriptPath",
   "geminiMdPath",
   "tgStylePath",
+  "threadsStylePath",
   "articleStylePath",
   "reelDirectorPath",
   "reelEditorPath",
@@ -81,6 +83,7 @@ function buildDefaultSettings(workspaceRoot: string): StudioSettings {
     lintScriptPath: path.join(workspaceRoot, ".agents", "skills", "humanizer-ru", "scripts", "lint.py"),
     geminiMdPath: path.join(workspaceRoot, "GEMINI.md"),
     tgStylePath: path.join(workspaceRoot, ".agents", "skills", "content-plan", "references", "tg-style.md"),
+    threadsStylePath: path.join(workspaceRoot, ".agents", "skills", "content-plan", "references", "threads-style.md"),
     articleStylePath: path.join(workspaceRoot, ".agents", "skills", "content-plan", "references", "articles-style.md"),
     reelDirectorPath: path.join(workspaceRoot, ".agents", "skills", "reel-director", "SKILL.md"),
     reelEditorPath: path.join(workspaceRoot, ".agents", "skills", "reel-editor", "SKILL.md"),
@@ -305,6 +308,7 @@ export class SettingsService {
   getWorkspaceDocs(): {
     geminiMd: string;
     tgStyle: string;
+    threadsStyle: string;
     articleStyle: string;
     reelDirector: string;
     reelEditor: string;
@@ -349,6 +353,7 @@ export class SettingsService {
     return {
       geminiMd: safeReadText(s.geminiMdPath),
       tgStyle: safeReadText(s.tgStylePath),
+      threadsStyle: safeReadText(s.threadsStylePath),
       articleStyle: safeReadText(s.articleStylePath),
       reelDirector: safeReadText(s.reelDirectorPath),
       reelEditor: safeReadText(s.reelEditorPath),
@@ -357,13 +362,14 @@ export class SettingsService {
   }
 
   updateWorkspaceDoc(
-    docKey: "geminiMd" | "tgStyle" | "articleStyle" | "reelDirector" | "reelEditor",
+    docKey: "geminiMd" | "tgStyle" | "threadsStyle" | "articleStyle" | "reelDirector" | "reelEditor",
     content: string,
   ): { ok: true; path: string } {
     const s = this.getSettings();
     const map: Record<typeof docKey, string> = {
       geminiMd: s.geminiMdPath,
       tgStyle: s.tgStylePath,
+      threadsStyle: s.threadsStylePath,
       articleStyle: s.articleStylePath,
       reelDirector: s.reelDirectorPath,
       reelEditor: s.reelEditorPath,
@@ -385,6 +391,8 @@ export class SettingsService {
       inboxExtraPrompt: "",
       articleAutoHumanize: true,
       articleExtraPrompt: "",
+      threadsAutoHumanize: true,
+      threadsExtraPrompt: "",
     };
     const raw = this.getMeta("pipelineConfig");
     if (!raw) return defaults;
@@ -413,6 +421,12 @@ export class SettingsService {
             : defaults.articleAutoHumanize,
         articleExtraPrompt:
           typeof parsed.articleExtraPrompt === "string" ? parsed.articleExtraPrompt : "",
+        threadsAutoHumanize:
+          typeof parsed.threadsAutoHumanize === "boolean"
+            ? parsed.threadsAutoHumanize
+            : defaults.threadsAutoHumanize,
+        threadsExtraPrompt:
+          typeof parsed.threadsExtraPrompt === "string" ? parsed.threadsExtraPrompt : "",
       };
     } catch {
       return defaults;
@@ -450,6 +464,14 @@ export class SettingsService {
         typeof patch.articleExtraPrompt === "string"
           ? patch.articleExtraPrompt
           : current.articleExtraPrompt ?? "",
+      threadsAutoHumanize:
+        typeof patch.threadsAutoHumanize === "boolean"
+          ? patch.threadsAutoHumanize
+          : current.threadsAutoHumanize ?? true,
+      threadsExtraPrompt:
+        typeof patch.threadsExtraPrompt === "string"
+          ? patch.threadsExtraPrompt
+          : current.threadsExtraPrompt ?? "",
     };
     this.setMeta("pipelineConfig", JSON.stringify(next));
     return next;

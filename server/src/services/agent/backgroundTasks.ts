@@ -80,6 +80,9 @@ export class BackgroundAgentManager {
       caption: null,
       reelGoal: null,
       series: null,
+      threadsTopicTag: null,
+      threadsReply: null,
+      threadsReplies: null,
       lintResult: null,
       hooks: null,
       error: null,
@@ -116,6 +119,9 @@ export class BackgroundAgentManager {
         | "caption"
         | "reelGoal"
         | "series"
+        | "threadsTopicTag"
+        | "threadsReply"
+        | "threadsReplies"
         | "lintResult"
         | "hooks"
         | "error"

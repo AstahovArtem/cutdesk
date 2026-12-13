@@ -756,6 +756,37 @@ test.describe("Cutdeck Studio E2E (5-tab Conveyor Architecture)", () => {
     await expect(page.getByText("Спонтанный тест без плана")).toBeVisible();
   });
 
+  test("6d. Threads Studio: create post, char counter, Meta compliance lint & Reply-First commenter", async ({
+    page,
+  }) => {
+    await page.goto(BASE_URL);
+    await expect(page.getByTestId("nav-threads")).toBeVisible();
+    await page.getByTestId("nav-threads").click();
+    await expect(page.getByTestId("threads-studio-page")).toBeVisible();
+
+    // Create a new Threads post
+    await page.getByTestId("threads-new-btn").click();
+    await expect(page.getByTestId("threads-title-input")).toBeVisible();
+
+    await page.getByTestId("threads-title-input").fill("Тест комплаенса Threads");
+    await page.getByTestId("threads-tag-input").fill("ИИ в разработке");
+    await page
+      .getByTestId("threads-body-textarea")
+      .fill("Напиши ДА в комменты! #один #два");
+    await expect(page.getByTestId("threads-char-counter")).toContainText("/ 500");
+
+    // Save and run Threads compliance check
+    await page.getByTestId("threads-save-btn").click();
+    await page.getByTestId("threads-lint-btn").click();
+    await expect(page.getByTestId("threads-lint-result")).toBeVisible();
+    await expect(page.getByTestId("threads-lint-result")).toContainText("Engagement Bait");
+
+    // Open Reply-First commenter modal
+    await page.getByTestId("threads-commenter-btn").click();
+    await expect(page.getByTestId("threads-commenter-modal")).toBeVisible();
+    await expect(page.getByTestId("threads-foreign-post-input")).toBeVisible();
+  });
+
   test("7. Zero console errors, page errors, and unexpected HTTP 4xx/5xx across entire session", async () => {
     expect(consoleErrors, `Console errors: ${consoleErrors.join(" | ")}`).toEqual([]);
     expect(pageErrors, `Page errors: ${pageErrors.join(" | ")}`).toEqual([]);

@@ -8,7 +8,7 @@ import type {
   UpdateProjectInput,
 } from "@studio/shared";
 import { CHANNEL_LABELS, FUNNEL_STAGE_LABELS } from "@studio/shared";
-import { BookOpen, Check, Clapperboard, Send, Trash2, X } from "lucide-react";
+import { AtSign, BookOpen, Check, Clapperboard, Send, Trash2, X } from "lucide-react";
 
 interface ProjectModalProps {
   open: boolean;
@@ -36,6 +36,7 @@ const EMOJI_PRESETS = ["🚀", "⚡", "🧠", "🎯", "🔥", "💎", "🛠️",
 
 const ALL_CHANNELS: Array<{ id: ContentType; icon: typeof Send; desc: string }> = [
   { id: "tg", icon: Send, desc: "Канал, база, прогрев" },
+  { id: "threads", icon: AtSign, desc: "Разговоры, охваты, тред" },
   { id: "reel", icon: Clapperboard, desc: "Короткое видео, охваты" },
   { id: "article", icon: BookOpen, desc: "Habr / VC.ru, лонгриды" },
 ];
@@ -61,11 +62,13 @@ export function ProjectModal({
   const [toneOfVoice, setToneOfVoice] = useState("");
   const [enabledChannels, setEnabledChannels] = useState<ContentType[]>([
     "tg",
+    "threads",
     "reel",
     "article",
   ]);
   const [channelRoles, setChannelRoles] = useState<ProjectChannelRoles>({
     reel: "awareness",
+    threads: "awareness",
     article: "awareness",
     tg: "trust",
   });
@@ -90,10 +93,11 @@ export function ProjectModal({
       setEnabledChannels(
         project.enabledChannels.length > 0
           ? [...project.enabledChannels]
-          : ["tg", "reel", "article"],
+          : ["tg", "threads", "reel", "article"],
       );
       setChannelRoles({
         reel: "awareness",
+        threads: "awareness",
         article: "awareness",
         tg: "trust",
         ...(project.channelRoles ?? {}),
@@ -108,9 +112,10 @@ export function ProjectModal({
       setAudience("");
       setContentTilt("");
       setToneOfVoice("");
-      setEnabledChannels(["tg", "reel", "article"]);
+      setEnabledChannels(["tg", "threads", "reel", "article"]);
       setChannelRoles({
         reel: "awareness",
+        threads: "awareness",
         article: "awareness",
         tg: "trust",
       });
@@ -135,22 +140,22 @@ export function ProjectModal({
     if (kind === "startup") {
       setEmoji("⚡");
       setColor("#6366f1");
-      setEnabledChannels(["tg", "reel", "article"]);
-      setChannelRoles({ reel: "awareness", article: "trust", tg: "conversion" });
+      setEnabledChannels(["tg", "threads", "reel", "article"]);
+      setChannelRoles({ reel: "awareness", threads: "awareness", article: "trust", tg: "conversion" });
       if (!audience) setAudience("Фаундеры, продакты и команды, которым нужен инструмент");
       if (!toneOfVoice) setToneOfVoice("Прямой, честный build-in-public без инфоцыганства");
     } else if (kind === "personal") {
       setEmoji("🔥");
       setColor("#f59e0b");
-      setEnabledChannels(["tg", "reel", "article"]);
-      setChannelRoles({ reel: "awareness", tg: "trust", article: "awareness" });
+      setEnabledChannels(["tg", "threads", "reel", "article"]);
+      setChannelRoles({ reel: "awareness", threads: "awareness", tg: "trust", article: "awareness" });
       if (!audience) setAudience("Разработчики, техлиды и создатели пет-проектов");
       if (!toneOfVoice) setToneOfVoice("Живой разговорный, личный опыт и реальные цифры");
     } else {
       setEmoji("🧠");
       setColor("#10b981");
-      setEnabledChannels(["tg", "article"]);
-      setChannelRoles({ article: "awareness", tg: "trust" });
+      setEnabledChannels(["tg", "threads", "article"]);
+      setChannelRoles({ article: "awareness", threads: "awareness", tg: "trust" });
       if (!audience) setAudience("Профильная аудитория и клиенты на экспертизу");
       if (!toneOfVoice) setToneOfVoice("Спокойный, структурный, разборы на фактах");
     }

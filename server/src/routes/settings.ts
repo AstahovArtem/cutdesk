@@ -41,7 +41,7 @@ export function createSettingsRouter(settingsService: SettingsService): Router {
 
   router.put("/docs", (req, res) => {
     const body = req.body as { key?: unknown; content?: unknown } | undefined;
-    const validKeys = new Set(["geminiMd", "tgStyle", "articleStyle", "reelDirector", "reelEditor"]);
+    const validKeys = new Set(["geminiMd", "tgStyle", "threadsStyle", "articleStyle", "reelDirector", "reelEditor"]);
     if (
       !body ||
       typeof body.key !== "string" ||
@@ -52,7 +52,7 @@ export function createSettingsRouter(settingsService: SettingsService): Router {
       return;
     }
     const result = settingsService.updateWorkspaceDoc(
-      body.key as "geminiMd" | "tgStyle" | "articleStyle" | "reelDirector" | "reelEditor",
+      body.key as "geminiMd" | "tgStyle" | "threadsStyle" | "articleStyle" | "reelDirector" | "reelEditor",
       body.content,
     );
     res.json(result);

@@ -25,6 +25,8 @@ import type {
   ReelGoal,
   StrategySummary,
   TgPostRole,
+  ThreadsFormat,
+  ThreadsGoal,
   UpdateCampaignInput,
   UpdateProjectGoalInput,
   UpdateProjectInput,
@@ -42,7 +44,7 @@ import type { AgentRegistryLike } from "./inboxService.js";
 import type { MemoryService } from "./memoryService.js";
 import type { PlanService } from "./planService.js";
 
-const VALID_CHANNELS = new Set<ContentType>(["tg", "reel", "article"]);
+const VALID_CHANNELS = new Set<ContentType>(["tg", "reel", "article", "threads"]);
 const VALID_FUNNEL = new Set<FunnelStage>(["awareness", "trust", "conversion"]);
 const VALID_CAMPAIGN_ROLES = new Set<CampaignRole>(["hub", "spoke"]);
 const VALID_CAMPAIGN_STATUSES = new Set<CampaignStatus>([
@@ -94,7 +96,7 @@ function parseJsonObject<T>(raw: string | null | undefined, fallback: T): T {
 }
 
 function parseEnabledChannels(raw: string | null | undefined): ContentType[] {
-  if (!raw || !raw.trim()) return ["tg", "reel", "article"];
+  if (!raw || !raw.trim()) return ["tg", "reel", "article", "threads"];
   try {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
@@ -106,7 +108,7 @@ function parseEnabledChannels(raw: string | null | undefined): ContentType[] {
   } catch {
     // ignore
   }
-  return ["tg", "reel", "article"];
+  return ["tg", "reel", "article", "threads"];
 }
 
 interface ProjectRow {
@@ -186,6 +188,7 @@ function rowToProject(row: ProjectRow): Project {
     enabledChannels: parseEnabledChannels(row.enabled_channels_json),
     channelRoles: parseJsonObject<ProjectChannelRoles>(row.channel_roles_json, {
       reel: "awareness",
+      threads: "awareness",
       article: "awareness",
       tg: "trust",
     }),
@@ -284,7 +287,7 @@ export function extractProposedCampaignFromText(
   }
 
   const allowedSet = new Set<ContentType>(
-    enabledChannels.length > 0 ? enabledChannels : ["tg", "reel", "article"],
+    enabledChannels.length > 0 ? enabledChannels : ["tg", "reel", "article", "threads"],
   );
   const fallbackChannel: ContentType = enabledChannels[0] ?? "tg";
 
@@ -357,6 +360,30 @@ export function extractProposedCampaignFromText(
               ? (s.format as ReelFormat)
               : type === "reel"
                 ? "story"
+                : null,
+          threadsGoal:
+            type === "threads" &&
+            typeof s.threadsGoal === "string" &&
+            ["reach", "trust", "convert"].includes(s.threadsGoal)
+              ? (s.threadsGoal as ThreadsGoal)
+              : type === "threads"
+                ? funnelStage === "conversion"
+                  ? "convert"
+                  : funnelStage === "trust"
+                    ? "trust"
+                    : "reach"
+                : null,
+          threadsFormat:
+            type === "threads" &&
+            typeof s.threadsFormat === "string" &&
+            ["single", "chain", "take", "question", "build_in_public", "long_note"].includes(
+              s.threadsFormat,
+            )
+              ? (s.threadsFormat as ThreadsFormat)
+              : type === "threads"
+                ? funnelStage === "trust"
+                  ? "build_in_public"
+                  : "single"
                 : null,
           summary: typeof s.summary === "string" ? s.summary.trim() : "",
           hookOrDraft:
@@ -928,6 +955,20 @@ export class ProjectService {
               ? "case"
               : "useful"
           : null;
+      const threadsGoal: ThreadsGoal | null =
+        type === "threads"
+          ? step.threadsGoal ??
+            (funnelStage === "conversion"
+              ? "convert"
+              : funnelStage === "trust"
+                ? "trust"
+                : "reach")
+          : null;
+      const threadsFormat: ThreadsFormat | null =
+        type === "threads"
+          ? step.threadsFormat ??
+            (funnelStage === "trust" ? "build_in_public" : "single")
+          : null;
 
       const notesParts = [
         step.summary,
@@ -950,6 +991,8 @@ export class ProjectService {
         format: type === "reel" ? step.format ?? "story" : null,
         platform: type === "article" ? step.platform ?? "vc" : null,
         articleGoal,
+        threadsGoal,
+        threadsFormat,
         date: type === "tg" && !dateStr.includes(" ") ? `${dateStr} 10:00` : dateStr,
         notes: notesParts.join("\n\n"),
         body: "",
@@ -1049,6 +1092,7 @@ export class ProjectService {
       tg: 0,
       reel: 0,
       article: 0,
+      threads: 0,
     };
 
     for (const item of activeItems) {
@@ -1303,6 +1347,8 @@ export class ProjectService {
       `      "platform": "habr" | "vc" | null,`,
       `      "role": "for_you" | "diary" | null,`,
       `      "format": "story" | "contrast" | "kitchen" | "skit" | "replica" | null,`,
+      `      "threadsGoal": "reach" | "trust" | "convert" | null,`,
+      `      "threadsFormat": "single" | "chain" | "take" | "question" | "build_in_public" | "long_note" | null,`,
       `      "summary": "Зачем этот шаг в цепочке и какой угол подачи (1-2 предложения)",`,
       `      "hookOrDraft": "Сильный заход / ключевые тезисы",`,
       `      "cta": "Мягкий мостик к следующему шагу или целевому действию"`,
