@@ -226,6 +226,26 @@ function registerIpcHandlers(): void {
     return result.filePaths[0];
   });
 
+  ipcMain.handle("studio:pickVideoFiles", async (_event, defaultPath?: unknown) => {
+    const owner = mainWindow ?? BrowserWindow.getFocusedWindow() ?? undefined;
+    const options: Electron.OpenDialogOptions = {
+      title: "Выберите видео (можно несколько дублей)",
+      properties: ["openFile", "multiSelections"],
+      filters: [{ name: "Video", extensions: ["mov", "mp4", "m4v"] }],
+      defaultPath:
+        typeof defaultPath === "string" && defaultPath.trim() && fs.existsSync(defaultPath)
+          ? defaultPath
+          : undefined,
+    };
+    const result = owner
+      ? await dialog.showOpenDialog(owner, options)
+      : await dialog.showOpenDialog(options);
+    if (result.canceled || result.filePaths.length === 0) {
+      return [];
+    }
+    return result.filePaths;
+  });
+
   ipcMain.handle(
     "studio:pickFile",
     async (

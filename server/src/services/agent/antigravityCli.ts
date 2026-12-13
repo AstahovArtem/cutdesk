@@ -6,6 +6,8 @@ import { promisify } from "node:util";
 import type {
   AgentStreamEvent,
   ChatAttachment,
+  ProviderModelOption,
+  ProviderModelsResponse,
   ProviderStatus,
   StudioSettings,
 } from "@studio/shared";
@@ -27,6 +29,97 @@ export interface SettingsProviderLike {
 const DEFAULT_TIMEOUT_MS = 180_000;
 const VERSION_TIMEOUT_MS = 10_000;
 const TEST_TIMEOUT_MS = 45_000;
+
+const AGY_DEFAULT_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"];
+const AGY_FALLBACK_MODELS: ProviderModelOption[] = [
+  { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", defaultEffort: "medium", supportedEfforts: AGY_DEFAULT_EFFORTS },
+  { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", defaultEffort: "low", supportedEfforts: AGY_DEFAULT_EFFORTS },
+  { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", defaultEffort: "medium", supportedEfforts: AGY_DEFAULT_EFFORTS },
+  { id: "claude-opus-4-5", label: "Claude Opus 4.5", defaultEffort: "high", supportedEfforts: AGY_DEFAULT_EFFORTS },
+];
+
+let agyModelsCache: { expiresAt: number; data: ProviderModelsResponse } | null = null;
+
+function stripAnsi(s: string): string {
+  return s.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "").replace(/\r/g, "");
+}
+
+export async function listAgyModels(
+  binaryPath = "agy",
+  forceRefresh = false
+): Promise<ProviderModelsResponse> {
+  if (!forceRefresh && agyModelsCache && Date.now() < agyModelsCache.expiresAt) {
+    return agyModelsCache.data;
+  }
+
+  let cliDefaultModel: string | undefined;
+  let cliDefaultEffort: string | undefined;
+  try {
+    const agySettingsPath = path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
+    if (fs.existsSync(agySettingsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(agySettingsPath, "utf8")) as Record<string, unknown>;
+      if (typeof parsed.model === "string" && parsed.model.trim()) {
+        cliDefaultModel = parsed.model.trim();
+      }
+      if (typeof parsed.effort === "string" && parsed.effort.trim()) {
+        cliDefaultEffort = parsed.effort.trim();
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  try {
+    const { stdout } = await execFileAsync(binaryPath || "agy", ["models"], {
+      timeout: 6_000,
+      maxBuffer: 1024 * 1024,
+    });
+    const clean = stripAnsi(stdout);
+    const seen = new Set<string>();
+    const discovered: ProviderModelOption[] = [];
+    for (const rawLine of clean.split("\n")) {
+      const line = rawLine.trim();
+      if (!line || /^error:/i.test(line) || /fetching available models/i.test(line)) continue;
+      // Match tokens like gemini-..., claude-..., gpt-..., etc.
+      const match = line.match(/^([a-zA-Z0-9][a-zA-Z0-9._:/-]{2,})\s*(?:[-–—|]\s*(.+))?$/);
+      if (match?.[1] && !seen.has(match[1]) && /[a-z]/i.test(match[1]) && /[-_.]/.test(match[1])) {
+        const id = match[1].trim();
+        const label = match[2]?.trim() ? `${match[2].trim()} (${id})` : id;
+        seen.add(id);
+        discovered.push({
+          id,
+          label,
+          supportedEfforts: AGY_DEFAULT_EFFORTS,
+        });
+      }
+    }
+    if (discovered.length > 0) {
+      const resp: ProviderModelsResponse = {
+        provider: "antigravity-cli",
+        models: discovered,
+        defaultEfforts: AGY_DEFAULT_EFFORTS,
+        cliDefaultModel,
+        cliDefaultEffort,
+        source: "agy-cli",
+      };
+      agyModelsCache = { expiresAt: Date.now() + 5 * 60 * 1000, data: resp };
+      return resp;
+    }
+  } catch {
+    // CLI unavailable or offline -> return fallback
+  }
+
+  const fallbackResp: ProviderModelsResponse = {
+    provider: "antigravity-cli",
+    models: AGY_FALLBACK_MODELS,
+    defaultEfforts: AGY_DEFAULT_EFFORTS,
+    cliDefaultModel,
+    cliDefaultEffort,
+    source: "fallback",
+  };
+  agyModelsCache = { expiresAt: Date.now() + 60 * 1000, data: fallbackResp };
+  return fallbackResp;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -303,8 +396,9 @@ export class AntigravityCliProvider implements AgentProvider {
       }
     }
 
-    if (opts?.effort) {
-      args.push("--effort", opts.effort);
+    const effort = (opts?.effort || settings.agyEffort || "").trim();
+    if (effort) {
+      args.push("--effort", effort);
     }
 
     const model = settings.agyModel?.trim();

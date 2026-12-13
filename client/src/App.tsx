@@ -469,7 +469,8 @@ export function App() {
               setActiveTab("articles");
             } else if (
               job.kind === "reel_auto_produce" ||
-              job.kind === "reel_analyze"
+              job.kind === "reel_analyze" ||
+              job.kind === "reel_compose"
             ) {
               if (job.reelSlug) {
                 setSelectedSlug(job.reelSlug);

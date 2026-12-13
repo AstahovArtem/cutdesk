@@ -7,6 +7,8 @@ import { promisify } from "node:util";
 import type {
   AgentStreamEvent,
   ChatAttachment,
+  ProviderModelOption,
+  ProviderModelsResponse,
   ProviderStatus,
   StudioSettings,
 } from "@studio/shared";
@@ -28,6 +30,90 @@ export interface SettingsProviderLike {
 const DEFAULT_TIMEOUT_MS = 180_000;
 const VERSION_TIMEOUT_MS = 10_000;
 const TEST_TIMEOUT_MS = 45_000;
+
+const CODEX_FALLBACK_EFFORTS = ["low", "medium", "high", "xhigh"];
+const CODEX_FALLBACK_MODELS: ProviderModelOption[] = [
+  { id: "gpt-5.4", label: "GPT-5.4", defaultEffort: "medium", supportedEfforts: CODEX_FALLBACK_EFFORTS },
+  { id: "gpt-5.3-codex", label: "GPT-5.3 Codex", defaultEffort: "medium", supportedEfforts: CODEX_FALLBACK_EFFORTS },
+  { id: "o3", label: "o3", defaultEffort: "medium", supportedEfforts: ["low", "medium", "high"] },
+  { id: "o4-mini", label: "o4-mini", defaultEffort: "medium", supportedEfforts: ["low", "medium", "high"] },
+];
+
+export function listCodexModels(): ProviderModelsResponse {
+  const codexDir = path.join(os.homedir(), ".codex");
+  let cliDefaultModel: string | undefined;
+  let cliDefaultEffort: string | undefined;
+
+  try {
+    const cfgPath = path.join(codexDir, "config.toml");
+    if (fs.existsSync(cfgPath)) {
+      const toml = fs.readFileSync(cfgPath, "utf8");
+      const mMatch = toml.match(/^\s*model\s*=\s*"([^"]+)"/m);
+      if (mMatch?.[1]) cliDefaultModel = mMatch[1].trim();
+      const eMatch = toml.match(/^\s*model_reasoning_effort\s*=\s*"([^"]+)"/m);
+      if (eMatch?.[1]) cliDefaultEffort = eMatch[1].trim();
+    }
+  } catch {
+    // ignore config read issues
+  }
+
+  try {
+    const cachePath = path.join(codexDir, "models_cache.json");
+    if (fs.existsSync(cachePath)) {
+      const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8")) as {
+        models?: Array<{
+          slug?: string;
+          display_name?: string;
+          visibility?: string;
+          default_reasoning_level?: string;
+          supported_reasoning_levels?: Array<{ effort?: string }>;
+        }>;
+      };
+      const rawModels = Array.isArray(parsed.models) ? parsed.models : [];
+      const visible = rawModels.filter(
+        (m) => m && typeof m.slug === "string" && m.slug.trim() && m.visibility !== "hide"
+      );
+      if (visible.length > 0) {
+        const models: ProviderModelOption[] = visible.map((m) => {
+          const id = m.slug!.trim();
+          const efforts = Array.isArray(m.supported_reasoning_levels)
+            ? m.supported_reasoning_levels
+                .map((x) => (typeof x?.effort === "string" ? x.effort.trim() : ""))
+                .filter(Boolean)
+            : [];
+          return {
+            id,
+            label: (m.display_name || id).trim(),
+            defaultEffort:
+              typeof m.default_reasoning_level === "string"
+                ? m.default_reasoning_level.trim()
+                : undefined,
+            supportedEfforts: efforts.length > 0 ? efforts : CODEX_FALLBACK_EFFORTS,
+          };
+        });
+        return {
+          provider: "codex-cli",
+          models,
+          defaultEfforts: CODEX_FALLBACK_EFFORTS,
+          cliDefaultModel,
+          cliDefaultEffort,
+          source: "codex-cache",
+        };
+      }
+    }
+  } catch {
+    // fall through to fallback list
+  }
+
+  return {
+    provider: "codex-cli",
+    models: CODEX_FALLBACK_MODELS,
+    defaultEfforts: CODEX_FALLBACK_EFFORTS,
+    cliDefaultModel,
+    cliDefaultEffort,
+    source: "fallback",
+  };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -259,10 +345,11 @@ export class CodexCliProvider implements AgentProvider {
 
     const startedAt = Date.now();
     try {
+      const configuredEffort = (this.settingsProvider.getSettings().codexEffort || "").trim();
       const result = await this.runText("Ответь ровно одним словом: OK", {
         timeoutMs: TEST_TIMEOUT_MS,
         isolateWorkspace: true,
-        effort: "low",
+        effort: configuredEffort || "low",
       });
       const latencyMs = Date.now() - startedAt;
       const reply = result.text.trim();
@@ -367,8 +454,9 @@ export class CodexCliProvider implements AgentProvider {
       args.push("-m", model);
     }
 
-    if (opts?.effort) {
-      args.push("-c", `model_reasoning_effort="${opts.effort}"`);
+    const effort = (opts?.effort || settings.codexEffort || "").trim();
+    if (effort) {
+      args.push("-c", `model_reasoning_effort="${effort}"`);
     }
 
     for (const imgPath of imagePaths) {

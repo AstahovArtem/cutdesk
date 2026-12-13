@@ -39,6 +39,8 @@ import {
   buildThreadsRepliesPrompt,
 } from "../services/agent/prompts.js";
 import type { AgentRegistry } from "../services/agent/provider.js";
+import { listAgyModels } from "../services/agent/antigravityCli.js";
+import { listCodexModels } from "../services/agent/codexCli.js";
 
 const VALID_SCOPES = new Set<ChatScope>([
   "inbox",
@@ -1692,6 +1694,30 @@ export function createAgentRouter(
             : undefined;
         const status = await agentRegistry.getStatus(providerId);
         res.json(status);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get(
+    "/models",
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const settings = settingsService.getSettings();
+        const providerParam =
+          typeof req.query.provider === "string" &&
+          (req.query.provider === "codex-cli" || req.query.provider === "antigravity-cli")
+            ? req.query.provider
+            : settings.aiProvider;
+        const refresh = req.query.refresh === "1" || req.query.refresh === "true";
+
+        if (providerParam === "codex-cli") {
+          res.json(listCodexModels());
+          return;
+        }
+        const models = await listAgyModels(settings.agyBinary || "agy", refresh);
+        res.json(models);
       } catch (err) {
         next(err);
       }

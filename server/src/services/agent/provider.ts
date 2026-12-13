@@ -18,7 +18,7 @@ export interface AgentRunOptions {
   signal?: AbortSignal;
   isolateWorkspace?: boolean;
   allowVisualReview?: boolean;
-  effort?: "low" | "medium" | "high";
+  effort?: string;
 }
 
 export interface AgentRunResult {

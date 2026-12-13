@@ -29,6 +29,7 @@ import type {
   AuthorMemoryItem,
   MemoryCategory,
   PipelineConfig,
+  ProviderModelsResponse,
   ProviderStatus,
   StudioSettings,
   TelegramStatusResponse,
@@ -114,6 +115,17 @@ interface FixRow {
 const AGY_INSTALL_CMD = "curl -fsSL https://antigravity.google/cli/install.sh | bash";
 const CODEX_INSTALL_CMD = "npm install -g @openai/codex && codex login";
 
+const EFFORT_LABELS: Record<string, string> = {
+  none: "Выключено (none)",
+  low: "Низкий (low)",
+  medium: "Средний (medium)",
+  high: "Высокий (high)",
+  xhigh: "Очень высокий (xhigh)",
+  max: "Максимум (max)",
+  ultra: "Ультра (ultra)",
+  persistent: "Постоянный (persistent)",
+};
+
 export interface SettingsPageProps {
   projectId?: string;
   onSettingsChanged?: () => void;
@@ -172,6 +184,9 @@ export function SettingsPage({ projectId, onSettingsChanged }: SettingsPageProps
 
   // Telegram Autoposting (Bot API + MTProto)
   const [tgStatus, setTgStatus] = useState<TelegramStatusResponse | null>(null);
+  const [providerModels, setProviderModels] = useState<ProviderModelsResponse | null>(null);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [customModelMode, setCustomModelMode] = useState(false);
   const [tgTesting, setTgTesting] = useState(false);
   const [tgTestMsg, setTgTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [mtPhone, setMtPhone] = useState("");
@@ -252,6 +267,50 @@ export function SettingsPage({ projectId, onSettingsChanged }: SettingsPageProps
       );
     } finally {
       setLoadingRuns(false);
+    }
+  };
+
+  const refreshProviderModels = useCallback(
+    async (providerId?: AiProviderId, forceRefresh = false) => {
+      setLoadingModels(true);
+      try {
+        const params = new URLSearchParams();
+        if (providerId) params.set("provider", providerId);
+        if (forceRefresh) params.set("refresh", "1");
+        const qs = params.toString() ? `?${params.toString()}` : "";
+        const data = await apiJson<ProviderModelsResponse>(`/api/agent/models${qs}`);
+        setProviderModels(data);
+      } catch {
+        // ignore
+      } finally {
+        setLoadingModels(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!settings?.aiProvider) return;
+    setCustomModelMode(false);
+    void refreshProviderModels(settings.aiProvider);
+  }, [settings?.aiProvider, refreshProviderModels]);
+
+  const handlePatchProviderSettings = async (patch: Partial<StudioSettings>) => {
+    if (!settings) return;
+    setSettings({ ...settings, ...patch });
+    setTestResult(null);
+    try {
+      const updated = await apiJson<StudioSettings>("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify(patch),
+      });
+      setSettings(updated);
+      onSettingsChanged?.();
+    } catch (error) {
+      showToast(
+        "err",
+        `Не удалось сохранить: ${error instanceof Error ? error.message : String(error)}`
+      );
     }
   };
 
@@ -355,7 +414,7 @@ export function SettingsPage({ projectId, onSettingsChanged }: SettingsPageProps
     setTestingAgent(true);
     setTestResult(null);
     try {
-      // Save current provider/binary/model first if changed so test checks active values
+      // Save current provider/binary/model/effort first if changed so test checks active values
       if (settings) {
         await apiJson<StudioSettings>("/api/settings", {
           method: "PUT",
@@ -363,8 +422,10 @@ export function SettingsPage({ projectId, onSettingsChanged }: SettingsPageProps
             aiProvider: settings.aiProvider,
             agyBinary: settings.agyBinary,
             agyModel: settings.agyModel,
+            agyEffort: settings.agyEffort ?? "",
             codexBinary: settings.codexBinary,
             codexModel: settings.codexModel,
+            codexEffort: settings.codexEffort ?? "",
           }),
         }).catch(() => {});
       }
@@ -708,91 +769,202 @@ export function SettingsPage({ projectId, onSettingsChanged }: SettingsPageProps
         )}
 
         {/* Provider inputs */}
-        {settings && (
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-            <label className="space-y-1.5 text-xs">
-              <span className="font-medium text-slate-300">Активный провайдер</span>
-              <select
-                data-testid="setting-aiProvider"
-                value={settings.aiProvider}
-                onChange={(e) => void handleSwitchProvider(e.target.value as AiProviderId)}
-                className="h-9 w-full rounded-xl border border-[#263656] bg-[#0f172a] px-3 text-xs text-white focus:border-amber-400 focus:outline-none cursor-pointer"
-              >
-                <option value="antigravity-cli">Antigravity CLI (agy)</option>
-                <option value="codex-cli">Codex CLI (codex)</option>
-              </select>
-              <p className="text-[11px] text-slate-500">
-                Переключается сразу, настройки обоих CLI сохраняются отдельно
-              </p>
-            </label>
+        {settings &&
+          (() => {
+            const isCodex = settings.aiProvider === "codex-cli";
+            const currentModel = (isCodex ? settings.codexModel : settings.agyModel) ?? "";
+            const currentEffort = (isCodex ? settings.codexEffort : settings.agyEffort) ?? "";
+            const modelsList =
+              providerModels?.provider === settings.aiProvider ? providerModels.models : [];
+            const matchedModel = modelsList.find((m) => m.id === currentModel);
+            const isCustomValue =
+              customModelMode || (Boolean(currentModel) && !matchedModel && modelsList.length > 0);
+            const selectModelValue = isCustomValue ? "__custom__" : currentModel;
 
-            {settings.aiProvider === "codex-cli" ? (
-              <>
+            const availableEfforts =
+              matchedModel?.supportedEfforts?.length
+                ? matchedModel.supportedEfforts
+                : providerModels?.provider === settings.aiProvider &&
+                  providerModels.defaultEfforts.length > 0
+                ? providerModels.defaultEfforts
+                : isCodex
+                ? ["low", "medium", "high", "xhigh"]
+                : ["none", "low", "medium", "high", "xhigh", "max"];
+
+            const defaultEffortHint =
+              matchedModel?.defaultEffort ||
+              (providerModels?.provider === settings.aiProvider
+                ? providerModels.cliDefaultEffort
+                : undefined);
+
+            const defaultModelHint =
+              providerModels?.provider === settings.aiProvider
+                ? providerModels.cliDefaultModel
+                : undefined;
+
+            const handleSelectModel = (val: string) => {
+              if (val === "__custom__") {
+                setCustomModelMode(true);
+                return;
+              }
+              setCustomModelMode(false);
+              const nextModelMeta = modelsList.find((m) => m.id === val);
+              const nextPatch: Partial<StudioSettings> = isCodex
+                ? { codexModel: val }
+                : { agyModel: val };
+              if (
+                currentEffort &&
+                nextModelMeta?.supportedEfforts?.length &&
+                !nextModelMeta.supportedEfforts.includes(currentEffort)
+              ) {
+                if (isCodex) nextPatch.codexEffort = "";
+                else nextPatch.agyEffort = "";
+              }
+              void handlePatchProviderSettings(nextPatch);
+            };
+
+            const handleSelectEffort = (val: string) => {
+              const nextPatch: Partial<StudioSettings> = isCodex
+                ? { codexEffort: val }
+                : { agyEffort: val };
+              void handlePatchProviderSettings(nextPatch);
+            };
+
+            return (
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <label className="space-y-1.5 text-xs">
-                  <span className="font-medium text-slate-300">Путь к бинарю codex</span>
-                  <input
-                    type="text"
-                    data-testid="setting-codexBinary"
-                    value={settings.codexBinary ?? "codex"}
-                    onChange={(e) => setSettings({ ...settings, codexBinary: e.target.value })}
-                    placeholder="codex"
-                    className="h-9 w-full rounded-xl border border-[#263656] bg-[#0f172a] px-3 font-mono text-xs text-white placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
-                  />
+                  <span className="font-medium text-slate-300">Активный провайдер</span>
+                  <select
+                    data-testid="setting-aiProvider"
+                    value={settings.aiProvider}
+                    onChange={(e) => void handleSwitchProvider(e.target.value as AiProviderId)}
+                    className="h-9 w-full rounded-xl border border-[#263656] bg-[#0f172a] px-3 text-xs text-white focus:border-amber-400 focus:outline-none cursor-pointer"
+                  >
+                    <option value="antigravity-cli">Antigravity CLI (agy)</option>
+                    <option value="codex-cli">Codex CLI (codex)</option>
+                  </select>
                   <p className="text-[11px] text-slate-500">
-                    Имя в PATH (codex) или полный путь к бинарю
+                    Настройки обоих CLI сохраняются отдельно
                   </p>
                 </label>
 
-                <label className="space-y-1.5 text-xs">
-                  <span className="font-medium text-slate-300">Модель Codex</span>
-                  <input
-                    type="text"
-                    data-testid="setting-codexModel"
-                    value={settings.codexModel ?? ""}
-                    onChange={(e) => setSettings({ ...settings, codexModel: e.target.value })}
-                    placeholder="Пусто = дефолт CLI"
-                    className="h-9 w-full rounded-xl border border-[#263656] bg-[#0f172a] px-3 font-mono text-xs text-white placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
-                  />
+                {isCodex ? (
+                  <label className="space-y-1.5 text-xs">
+                    <span className="font-medium text-slate-300">Путь к бинарю codex</span>
+                    <input
+                      type="text"
+                      data-testid="setting-codexBinary"
+                      value={settings.codexBinary ?? "codex"}
+                      onChange={(e) => setSettings({ ...settings, codexBinary: e.target.value })}
+                      placeholder="codex"
+                      className="h-9 w-full rounded-xl border border-[#263656] bg-[#0f172a] px-3 font-mono text-xs text-white placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
+                    />
+                    <p className="text-[11px] text-slate-500">
+                      Имя в PATH (codex) или полный путь
+                    </p>
+                  </label>
+                ) : (
+                  <label className="space-y-1.5 text-xs">
+                    <span className="font-medium text-slate-300">Путь к бинарю agy</span>
+                    <input
+                      type="text"
+                      data-testid="setting-agyBinary"
+                      value={settings.agyBinary}
+                      onChange={(e) => setSettings({ ...settings, agyBinary: e.target.value })}
+                      placeholder="agy"
+                      className="h-9 w-full rounded-xl border border-[#263656] bg-[#0f172a] px-3 font-mono text-xs text-white placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
+                    />
+                    <p className="text-[11px] text-slate-500">
+                      Имя в PATH (agy) или полный путь
+                    </p>
+                  </label>
+                )}
+
+                <div className="space-y-1.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-slate-300">
+                      {isCodex ? "Модель Codex" : "Модель Antigravity"}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={loadingModels}
+                      onClick={() => void refreshProviderModels(settings.aiProvider, true)}
+                      className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200 disabled:opacity-50 cursor-pointer"
+                      title="Обновить список моделей"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${loadingModels ? "animate-spin" : ""}`} />
+                      Обновить
+                    </button>
+                  </div>
+                  <select
+                    data-testid={isCodex ? "setting-codexModel" : "setting-agyModel"}
+                    value={selectModelValue}
+                    onChange={(e) => handleSelectModel(e.target.value)}
+                    className="h-9 w-full rounded-xl border border-[#263656] bg-[#0f172a] px-3 text-xs text-white focus:border-amber-400 focus:outline-none cursor-pointer"
+                  >
+                    <option value="">
+                      {defaultModelHint
+                        ? `По умолчанию CLI (${defaultModelHint})`
+                        : "По умолчанию CLI"}
+                    </option>
+                    {modelsList.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label !== m.id ? `${m.label} (${m.id})` : m.id}
+                      </option>
+                    ))}
+                    <option value="__custom__">Указать вручную…</option>
+                  </select>
+                  {isCustomValue && (
+                    <input
+                      type="text"
+                      data-testid={isCodex ? "setting-codexModel-custom" : "setting-agyModel-custom"}
+                      value={currentModel}
+                      onChange={(e) =>
+                        setSettings(
+                          isCodex
+                            ? { ...settings, codexModel: e.target.value }
+                            : { ...settings, agyModel: e.target.value }
+                        )
+                      }
+                      placeholder="Введите ID модели"
+                      className="mt-1.5 h-8.5 w-full rounded-xl border border-amber-400/40 bg-[#0f172a] px-3 font-mono text-xs text-white placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
+                    />
+                  )}
                   <p className="text-[11px] text-slate-500">
-                    Оставьте пустым, чтобы использовать дефолт Codex CLI
+                    {providerModels?.source === "codex-cache"
+                      ? "Загружено из локального кэша Codex CLI"
+                      : providerModels?.source === "agy-cli"
+                      ? "Загружено из Antigravity CLI"
+                      : "Можно выбрать из списка или указать вручную"}
                   </p>
-                </label>
-              </>
-            ) : (
-              <>
-                <label className="space-y-1.5 text-xs">
-                  <span className="font-medium text-slate-300">Путь к бинарю agy</span>
-                  <input
-                    type="text"
-                    data-testid="setting-agyBinary"
-                    value={settings.agyBinary}
-                    onChange={(e) => setSettings({ ...settings, agyBinary: e.target.value })}
-                    placeholder="agy"
-                    className="h-9 w-full rounded-xl border border-[#263656] bg-[#0f172a] px-3 font-mono text-xs text-white placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
-                  />
-                  <p className="text-[11px] text-slate-500">
-                    Имя в PATH (agy) или полный путь к бинарю
-                  </p>
-                </label>
+                </div>
 
                 <label className="space-y-1.5 text-xs">
-                  <span className="font-medium text-slate-300">Модель по умолчанию</span>
-                  <input
-                    type="text"
-                    data-testid="setting-agyModel"
-                    value={settings.agyModel}
-                    onChange={(e) => setSettings({ ...settings, agyModel: e.target.value })}
-                    placeholder="Пусто = дефолт CLI"
-                    className="h-9 w-full rounded-xl border border-[#263656] bg-[#0f172a] px-3 font-mono text-xs text-white placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
-                  />
+                  <span className="font-medium text-slate-300">Уровень мышления (effort)</span>
+                  <select
+                    data-testid={isCodex ? "setting-codexEffort" : "setting-agyEffort"}
+                    value={currentEffort}
+                    onChange={(e) => handleSelectEffort(e.target.value)}
+                    className="h-9 w-full rounded-xl border border-[#263656] bg-[#0f172a] px-3 text-xs text-white focus:border-amber-400 focus:outline-none cursor-pointer"
+                  >
+                    <option value="">
+                      {defaultEffortHint
+                        ? `По умолчанию (${defaultEffortHint})`
+                        : "По умолчанию"}
+                    </option>
+                    {availableEfforts.map((eff) => (
+                      <option key={eff} value={eff}>
+                        {EFFORT_LABELS[eff] ?? eff}
+                      </option>
+                    ))}
+                  </select>
                   <p className="text-[11px] text-slate-500">
-                    Оставьте пустым, чтобы использовать дефолт Antigravity CLI
+                    Низкий — быстрее для чата и правок, высокий — глубже для разборов и статей
                   </p>
                 </label>
-              </>
-            )}
-          </div>
-        )}
+              </div>
+            );
+          })()}
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
           <div className="flex flex-wrap items-center gap-2">

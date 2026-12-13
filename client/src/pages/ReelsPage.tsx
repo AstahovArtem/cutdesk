@@ -645,11 +645,15 @@ export function ReelsPage({
     }
   };
 
-  const handleQuickVideoUpload = async (file: File) => {
+  const handleQuickVideoUpload = async (files: File[]) => {
+    const validFiles = files.filter((f) => f && f.size > 0);
+    if (validFiles.length === 0) return;
     setQuickUploading(true);
     try {
       const form = new FormData();
-      form.append("video", file);
+      for (const file of validFiles) {
+        form.append("videos", file);
+      }
       form.append("spontaneous", "true");
       form.append("autoProduce", "true");
       if (projectId) form.append("projectId", projectId);
@@ -671,7 +675,11 @@ export function ReelsPage({
         onSelectItemId(created.itemId);
       }
       setStage("montage");
-      showToast("Видео добавлено · запущен авто-монтаж");
+      showToast(
+        validFiles.length > 1
+          ? `Загружено ${validFiles.length} дубля · запущена компоновка и монтаж`
+          : "Видео добавлено · запущен авто-монтаж"
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Не удалось загрузить видео");
     } finally {
@@ -682,19 +690,24 @@ export function ReelsPage({
   const handleQuickPickVideo = async () => {
     const native = (
       window as unknown as {
-        studioNative?: { pickVideoFile?: (defaultPath?: string) => Promise<string | null> };
+        studioNative?: {
+          pickVideoFile?: (defaultPath?: string) => Promise<string | null>;
+          pickVideoFiles?: (defaultPath?: string) => Promise<string[]>;
+        };
       }
     ).studioNative;
-    if (native?.pickVideoFile) {
-      const picked = await native.pickVideoFile();
-      if (!picked) return;
+    if (native?.pickVideoFiles || native?.pickVideoFile) {
+      const pickedPaths = native.pickVideoFiles
+        ? await native.pickVideoFiles()
+        : await native.pickVideoFile!().then((p) => (p ? [p] : []));
+      if (!pickedPaths || pickedPaths.length === 0) return;
       setQuickUploading(true);
       try {
         const res = await fetch("/api/reels/intake/import", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            filePath: picked,
+            filePaths: pickedPaths,
             copyMode: "copy",
             spontaneous: true,
             autoProduce: true,
@@ -714,7 +727,11 @@ export function ReelsPage({
           onSelectItemId(created.itemId);
         }
         setStage("montage");
-        showToast("Видео добавлено · запущен авто-монтаж");
+        showToast(
+          pickedPaths.length > 1
+            ? `Добавлено ${pickedPaths.length} дубля · запущена компоновка и монтаж`
+            : "Видео добавлено · запущен авто-монтаж"
+        );
       } catch (err) {
         showToast(err instanceof Error ? err.message : "Не удалось импортировать видео");
       } finally {
@@ -1105,8 +1122,8 @@ export function ReelsPage({
         onDrop={(e) => {
           e.preventDefault();
           setRailDragOver(false);
-          const f = e.dataTransfer.files?.[0];
-          if (f) void handleQuickVideoUpload(f);
+          const files = Array.from(e.dataTransfer.files ?? []);
+          if (files.length > 0) void handleQuickVideoUpload(files);
         }}
         className={`w-60 shrink-0 border-r bg-[#0d1526] flex flex-col transition-colors ${
           railDragOver ? "border-amber-400 bg-amber-400/5" : "border-white/[0.07]"
@@ -1115,11 +1132,12 @@ export function ReelsPage({
         <input
           ref={quickVideoInputRef}
           type="file"
+          multiple
           accept="video/*,.mov,.mp4,.m4v"
           className="hidden"
           onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) void handleQuickVideoUpload(f);
+            const files = Array.from(e.target.files ?? []);
+            if (files.length > 0) void handleQuickVideoUpload(files);
             e.target.value = "";
           }}
         />

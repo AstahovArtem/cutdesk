@@ -623,14 +623,32 @@ export interface StudioSettings {
   aiProvider: AiProviderId;
   agyBinary: string;
   agyModel: string;
+  agyEffort: string;
   codexBinary: string;
   codexModel: string;
+  codexEffort: string;
   tgPublishMode: TgPublishMode;
   tgChannel: string;
   tgBotToken: string;
   tgApiId: string;
   tgApiHash: string;
   autoExportPlanJs: boolean;
+}
+
+export interface ProviderModelOption {
+  id: string;
+  label: string;
+  defaultEffort?: string;
+  supportedEfforts: string[];
+}
+
+export interface ProviderModelsResponse {
+  provider: AiProviderId;
+  models: ProviderModelOption[];
+  defaultEfforts: string[];
+  cliDefaultModel?: string;
+  cliDefaultEffort?: string;
+  source: "codex-cache" | "agy-cli" | "fallback";
 }
 
 export interface ProviderStatus {
@@ -787,6 +805,7 @@ export interface AgentBackgroundJob {
     | "reel_script_hooks"
     | "reel_analyze"
     | "reel_auto_produce"
+    | "reel_compose"
     | "article_pipeline"
     | "article_refine"
     | "article_titles"
@@ -869,6 +888,22 @@ export interface ReelAnalysis {
   updatedAt: string;
 }
 
+export interface ReelComposeClip {
+  source: string;
+  start: number;
+  end: number;
+  reason?: string;
+}
+
+export interface ReelComposePlan {
+  strategy: string;
+  primarySource?: string;
+  clips: ReelComposeClip[];
+  sources: string[];
+  outputSource: string;
+  updatedAt: string;
+}
+
 export interface ReelConfig {
   language?: string;
   whisper_model?: string;
@@ -916,6 +951,7 @@ export interface ReelConfig {
   };
   fixes?: Record<string, string>;
   overlays?: ReelOverlay[];
+  compose?: ReelComposePlan | null;
   cta?: {
     file: string;
     at_phrase: string;

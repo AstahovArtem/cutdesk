@@ -12,6 +12,7 @@ export interface StudioNativeApi {
   revealInFinder: (targetPath: string) => Promise<{ ok: boolean; error?: string }>;
   pickDirectory: (defaultPath?: string) => Promise<string | null>;
   pickVideoFile: (defaultPath?: string) => Promise<string | null>;
+  pickVideoFiles: (defaultPath?: string) => Promise<string[]>;
   pickFile: (options?: PickFileOptions) => Promise<string | null>;
   readClipboardImage: () => Promise<{ dataUrl: string; width: number; height: number } | null>;
   writeClipboardImage: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
@@ -26,6 +27,8 @@ const studioNative: StudioNativeApi = {
     ipcRenderer.invoke("studio:pickDirectory", defaultPath),
   pickVideoFile: (defaultPath?: string) =>
     ipcRenderer.invoke("studio:pickVideoFile", defaultPath),
+  pickVideoFiles: (defaultPath?: string) =>
+    ipcRenderer.invoke("studio:pickVideoFiles", defaultPath),
   pickFile: (options?: PickFileOptions) =>
     ipcRenderer.invoke("studio:pickFile", options),
   readClipboardImage: () => ipcRenderer.invoke("studio:readClipboardImage"),

@@ -10,6 +10,8 @@ import type {
   ContentStatus,
   IntakeScanCandidate,
   ReelAnalysis,
+  ReelComposeClip,
+  ReelComposePlan,
   ReelConfig,
   ReelEditorialSuggestion,
   ReelJob,
@@ -28,10 +30,16 @@ import type { PlanService } from "./planService.js";
 import type { SettingsService } from "./settingsService.js";
 import type { MemoryService } from "./memoryService.js";
 import type { BackgroundAgentManager } from "./agent/backgroundTasks.js";
-import { buildReelAnalyzePrompt, buildReelRevisionPrompt } from "./agent/prompts.js";
+import {
+  buildReelAnalyzePrompt,
+  buildReelComposePrompt,
+  buildReelRevisionPrompt,
+  type ReelComposeTakeInput,
+} from "./agent/prompts.js";
 import type { AgentRegistry } from "./agent/provider.js";
 
 const VIDEO_EXTS = new Set([".mov", ".mp4", ".m4v"]);
+const COMBINED_MASTER_NAME = "combined.mov";
 const INTAKE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 const INTAKE_MAX_DOWNLOADS = 30;
 const MAX_LOG_CHARS = 200_000;
@@ -231,6 +239,15 @@ function safeReadJson<T>(filePath: string): T | null {
     return JSON.parse(raw) as T;
   } catch {
     return null;
+  }
+}
+
+function readJsonSafe<T>(filePath: string, fallback: T): T {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
+  } catch {
+    return fallback;
   }
 }
 
@@ -640,6 +657,51 @@ function computeScaledDimensions(
   };
 }
 
+function resolveUniqueVideoName(dirPath: string, desiredName: string): string {
+  const parsed = path.parse(desiredName);
+  const ext = VIDEO_EXTS.has(parsed.ext.toLowerCase()) ? parsed.ext : ".mov";
+  let base = parsed.name || "video";
+  if (`${base}${ext}`.toLowerCase() === COMBINED_MASTER_NAME) {
+    base = "take_combined";
+  }
+  let candidate = `${base}${ext}`;
+  let idx = 2;
+  while (fs.existsSync(path.join(dirPath, candidate))) {
+    candidate = `${base}_${idx}${ext}`;
+    idx += 1;
+  }
+  return candidate;
+}
+
+async function probeMediaDurationAndAudio(
+  filePath: string
+): Promise<{ durationSec: number; hasAudio: boolean }> {
+  try {
+    const { stdout } = await runProcessQuiet(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type:format=duration",
+        "-of",
+        "json",
+        filePath,
+      ],
+      10_000
+    );
+    const parsed = JSON.parse(stdout) as {
+      streams?: Array<{ codec_type?: string }>;
+      format?: { duration?: string | number };
+    };
+    const durationSec = Math.max(0, Number(parsed.format?.duration ?? 0) || 0);
+    const hasAudio = (parsed.streams ?? []).some((s) => s.codec_type === "audio");
+    return { durationSec, hasAudio };
+  } catch {
+    return { durationSec: 0, hasAudio: false };
+  }
+}
+
 export class ReelService {
   private readonly jobEmitters = new Map<string, EventEmitter>();
   private readonly sourceProbeCache = new Map<string, SourceVideoProbe | null>();
@@ -810,6 +872,14 @@ export class ReelService {
       const jobBase = path.basename(latestJob.sourceVideo);
       if (sourceVideos.includes(jobBase)) {
         activeSource = jobBase;
+      }
+    }
+    if (!activeSource) {
+      const combinedMatch = sourceVideos.find(
+        (name) => name.toLowerCase() === COMBINED_MASTER_NAME
+      );
+      if (combinedMatch) {
+        activeSource = combinedMatch;
       }
     }
     if (!activeSource) {
@@ -1313,7 +1383,8 @@ export class ReelService {
     const targetDir = this.assertSafeSlug(targetSlug);
     fs.mkdirSync(targetDir, { recursive: true });
 
-    const destPath = path.join(targetDir, originalName);
+    const targetName = resolveUniqueVideoName(targetDir, originalName);
+    const destPath = path.join(targetDir, targetName);
     const settings = this.settingsService.getSettings();
     const downloadsRoot = path.resolve(settings.downloadsDir);
     const workspaceRoot = path.resolve(settings.workspaceRoot);
@@ -1374,7 +1445,8 @@ export class ReelService {
     const targetDir = this.assertSafeSlug(targetSlug);
     fs.mkdirSync(targetDir, { recursive: true });
 
-    const destPath = path.join(targetDir, finalName);
+    const targetName = resolveUniqueVideoName(targetDir, finalName);
+    const destPath = path.join(targetDir, targetName);
     moveFileSafe(tempFilePath, destPath);
     void this.warmSourcePreview(destPath);
 
@@ -1387,13 +1459,113 @@ export class ReelService {
         this.loadContentItemsLite()
       );
       if (!existing) {
-        this.createSpontaneousItem(targetSlug, finalName, {
+        this.createSpontaneousItem(targetSlug, targetName, {
           projectId: opts.projectId,
           title: opts.title,
         });
       }
     }
     return this.getProject(targetSlug);
+  }
+
+  importSourceVideos(input: {
+    filePaths: string[];
+    itemId?: string;
+    slug?: string;
+    copyMode?: "move" | "copy";
+    spontaneous?: boolean;
+    projectId?: string;
+    title?: string;
+  }): ReelProjectDetail {
+    const cleaned = input.filePaths.map((p) => p.trim()).filter(Boolean);
+    if (cleaned.length === 0) {
+      throw new ReelServiceError("Не передан ни один видеофайл", 400);
+    }
+
+    let detail = this.importSourceVideo({
+      filePath: cleaned[0],
+      itemId: input.itemId,
+      slug: input.slug,
+      copyMode: input.copyMode,
+      spontaneous: input.spontaneous,
+      projectId: input.projectId,
+      title: input.title,
+    });
+
+    for (let i = 1; i < cleaned.length; i++) {
+      detail = this.importSourceVideo({
+        filePath: cleaned[i],
+        slug: detail.slug,
+        copyMode: input.copyMode,
+        spontaneous: false,
+      });
+    }
+    return detail;
+  }
+
+  importUploadedVideos(
+    files: Array<{ tempFilePath: string; originalName: string }>,
+    opts: {
+      itemId?: string;
+      slug?: string;
+      spontaneous?: boolean;
+      projectId?: string;
+      title?: string;
+    } = {}
+  ): ReelProjectDetail {
+    if (files.length === 0) {
+      throw new ReelServiceError("Не передан ни один видеофайл", 400);
+    }
+
+    let detail = this.importUploadedVideo(
+      files[0].tempFilePath,
+      files[0].originalName,
+      opts
+    );
+
+    for (let i = 1; i < files.length; i++) {
+      detail = this.importUploadedVideo(
+        files[i].tempFilePath,
+        files[i].originalName,
+        { slug: detail.slug, spontaneous: false }
+      );
+    }
+    return detail;
+  }
+
+  deleteSourceVideo(slug: string, fileName: string): ReelProjectDetail {
+    const dirPath = this.assertSafeSlug(slug);
+    const safeName = path.basename(fileName.trim());
+    if (!safeName || !isVideoFileName(safeName)) {
+      throw new ReelServiceError("Некорректное имя видеофайла", 400);
+    }
+    const targetPath = this.assertInsideDir(dirPath, path.join(dirPath, safeName));
+    if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+      throw new ReelServiceError(`Файл "${safeName}" не найден`, 404);
+    }
+    fs.unlinkSync(targetPath);
+
+    const stem = path.parse(safeName).name;
+    const workStemDir = path.join(dirPath, ".work", stem);
+    if (fs.existsSync(workStemDir)) {
+      try {
+        fs.rmSync(workStemDir, { recursive: true, force: true });
+      } catch {
+        // ignore cache cleanup failure
+      }
+    }
+
+    if (safeName.toLowerCase() === COMBINED_MASTER_NAME) {
+      const cfgPath = path.join(dirPath, "reel.json");
+      const currentCfg = readJsonSafe<ReelConfig>(cfgPath, {});
+      if (currentCfg.compose) {
+        const nextCfg = { ...currentCfg };
+        delete nextCfg.compose;
+        writeJsonAtomic(cfgPath, nextCfg);
+      }
+    }
+
+    return this.getProject(slug);
   }
 
   saveConfig(
@@ -2242,7 +2414,40 @@ export class ReelService {
     void (async () => {
       try {
         let current = this.getProject(slug);
-        if (!current.hasTranscript || !current.sourceSheetImage) {
+        const rawTakes = this.listRawSourceTakes(current.dirPath);
+        const hasCombined = current.sourceVideos.some(
+          (v) => v.toLowerCase() === COMBINED_MASTER_NAME
+        );
+
+        // If 2+ raw takes were dropped together and not yet composed, auto-compose them first!
+        if (rawTakes.length >= 2 && !hasCombined) {
+          this.backgroundManager?.updateJob(entry.job.id, {
+            stage: `Компоновка ${rawTakes.length} дублей...`,
+            progress: 8,
+          });
+          await this.composeTakes(slug, {
+            onProgress: (stage, pct) => {
+              const mapped = 8 + Math.round((pct / 100) * 34);
+              this.backgroundManager?.updateJob(entry.job.id, {
+                stage,
+                progress: Math.min(42, mapped),
+              });
+            },
+          });
+          current = this.getProject(slug);
+          // Transcribe combined.mov so AI review sees the merged transcript & frames
+          await this.runJobAndWait(
+            slug,
+            { step: "transcribe", sourceVideo: COMBINED_MASTER_NAME },
+            (j) => {
+              const mapped = 42 + Math.round((j.progress / 100) * 8);
+              this.backgroundManager?.updateJob(entry.job.id, {
+                stage: j.currentStage || "Расшифровка склейки...",
+                progress: Math.min(50, mapped),
+              });
+            }
+          );
+        } else if (!current.hasTranscript || !current.sourceSheetImage) {
           this.backgroundManager?.updateJob(entry.job.id, {
             stage: "Расшифровка речи и раскадровка...",
             progress: 12,
@@ -2258,7 +2463,7 @@ export class ReelService {
 
         this.backgroundManager?.updateJob(entry.job.id, {
           stage: "ИИ-редактор разбирает видео и кадры...",
-          progress: 48,
+          progress: 52,
         });
         try {
           const { analysis } = await this.analyzeProject(slug);
@@ -2278,6 +2483,9 @@ export class ReelService {
 
         if (!opts?.skipRender) {
           current = this.getProject(slug);
+          const renderSource = current.sourceVideos.find(
+            (v) => v.toLowerCase() === COMBINED_MASTER_NAME
+          );
           this.backgroundManager?.updateJob(entry.job.id, {
             stage: "Авто-монтаж: паузы, зумы, звук, субтитры...",
             progress: 66,
@@ -2286,6 +2494,7 @@ export class ReelService {
             slug,
             {
               step: "render",
+              sourceVideo: renderSource || undefined,
               // Respect user's choice: never force a hook badge if hookTitle is empty
               title: current.hookTitle ?? "",
             },
@@ -2309,6 +2518,524 @@ export class ReelService {
         this.backgroundManager?.updateJob(entry.job.id, {
           status: "error",
           stage: "Ошибка авто-монтажа",
+          error: err instanceof Error ? err.message : String(err),
+          finishedAt: new Date().toISOString(),
+        });
+      }
+    })();
+
+    return { backgroundJob: { ...entry.job }, detail };
+  }
+
+  private listRawSourceTakes(dirPath: string): string[] {
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const items: Array<{ name: string; birthMs: number }> = [];
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      if (!isVideoFileName(entry.name)) continue;
+      if (entry.name.toLowerCase() === COMBINED_MASTER_NAME) continue;
+      let birthMs = 0;
+      try {
+        const st = fs.statSync(path.join(dirPath, entry.name));
+        birthMs = st.birthtimeMs || st.mtimeMs || 0;
+      } catch {
+        birthMs = 0;
+      }
+      items.push({ name: entry.name, birthMs });
+    }
+    // Chronological order (numeric filename order first if same batch, else birthtime)
+    items.sort(
+      (a, b) =>
+        a.name.localeCompare(b.name, undefined, { numeric: true }) ||
+        a.birthMs - b.birthMs
+    );
+    return items.map((i) => i.name);
+  }
+
+  async composeTakes(
+    slug: string,
+    opts?: {
+      primarySource?: string;
+      instruction?: string;
+      onProgress?: (stage: string, progress: number) => void;
+    }
+  ): Promise<{ plan: ReelComposePlan; detail: ReelProjectDetail }> {
+    const detail = this.getProject(slug);
+    const dirPath = detail.dirPath;
+    const rawTakes = this.listRawSourceTakes(dirPath);
+    if (rawTakes.length < 2) {
+      throw new ReelServiceError(
+        "Для компоновки нужно минимум 2 видео-исходника в проекте",
+        400
+      );
+    }
+
+    const report = (stage: string, progress: number) => {
+      opts?.onProgress?.(stage, progress);
+    };
+
+    // 1. Transcribe & convert each raw take to upright SDR if not already cached
+    const takeInfos: Array<
+      ReelComposeTakeInput & { mediaPath: string; hasAudio: boolean }
+    > = [];
+
+    for (let i = 0; i < rawTakes.length; i++) {
+      const takeName = rawTakes[i];
+      const stem = path.parse(takeName).name;
+      const workStemDir = path.join(dirPath, ".work", stem);
+      const sdrPath = path.join(workStemDir, "sdr.mov");
+      const trPath = path.join(workStemDir, "transcript.json");
+
+      if (!fs.existsSync(trPath)) {
+        const basePct = 5 + Math.round((i / rawTakes.length) * 40);
+        report(`Расшифровка дубля ${i + 1}/${rawTakes.length} (${takeName})...`, basePct);
+        await this.runJobAndWait(slug, {
+          step: "transcribe",
+          sourceVideo: takeName,
+        });
+      }
+
+      const mediaPath = fs.existsSync(sdrPath)
+        ? sdrPath
+        : path.join(dirPath, takeName);
+      const { durationSec, hasAudio } = await probeMediaDurationAndAudio(mediaPath);
+      const rawTranscript = readJsonSafe<ReelTranscript | null>(trPath, null);
+      const segments = Array.isArray(rawTranscript?.segments)
+        ? rawTranscript.segments.map((s) => ({
+            start: Number(s.start) || 0,
+            end: Number(s.end) || 0,
+            text: String(s.text ?? "").trim(),
+          }))
+        : [];
+      const fallbackDur =
+        durationSec > 0
+          ? durationSec
+          : segments.length > 0
+          ? Math.max(...segments.map((s) => s.end))
+          : 0;
+
+      takeInfos.push({
+        fileName: takeName,
+        durationSec: fallbackDur,
+        segments,
+        mediaPath,
+        hasAudio,
+      });
+    }
+
+    // 2. Resolve primary video (explicit choice -> longest take by duration -> first take)
+    let resolvedPrimary = takeInfos[0].fileName;
+    if (opts?.primarySource?.trim()) {
+      const wanted = path.basename(opts.primarySource.trim()).toLowerCase();
+      const matched = takeInfos.find((t) => t.fileName.toLowerCase() === wanted);
+      if (matched) resolvedPrimary = matched.fileName;
+    } else {
+      let longest = takeInfos[0];
+      for (const t of takeInfos) {
+        if (t.durationSec > longest.durationSec) {
+          longest = t;
+        }
+      }
+      resolvedPrimary = longest.fileName;
+    }
+
+    const orderedTakes = [
+      ...takeInfos.filter((t) => t.fileName === resolvedPrimary),
+      ...takeInfos.filter((t) => t.fileName !== resolvedPrimary),
+    ];
+
+    // Ask AI Editor to build on the primary video while splicing retakes into overlapping spots
+    report("ИИ-редактор сравнивает дубли с основным видео...", 52);
+    const linkedItem = detail.itemId ? this.planService.getItem(detail.itemId) : null;
+    const prompt = buildReelComposePrompt({
+      takes: orderedTakes.map((t) => ({
+        fileName: t.fileName,
+        durationSec: t.durationSec,
+        segments: t.segments,
+      })),
+      primarySource: resolvedPrimary,
+      script: linkedItem?.body || linkedItem?.notes || undefined,
+      instruction: opts?.instruction?.trim() || undefined,
+    });
+
+    const aiRes = await this.agentRegistry.runText("montage", prompt);
+    const parsed = extractJsonObject(aiRes.text);
+    const takeMap = new Map(takeInfos.map((t) => [t.fileName.toLowerCase(), t]));
+
+    const rawClips = Array.isArray(parsed.clips) ? parsed.clips : [];
+    const validClips: ReelComposeClip[] = [];
+
+    for (const item of rawClips) {
+      if (!isPlainObject(item)) continue;
+      const srcStr = typeof item.source === "string" ? item.source.trim() : "";
+      const matched = takeMap.get(path.basename(srcStr).toLowerCase());
+      if (!matched) continue;
+      const rawStart = Number(item.start);
+      const rawEnd = Number(item.end);
+      if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) continue;
+      const maxDur = matched.durationSec > 0 ? matched.durationSec : rawEnd;
+      const start = Math.max(0, Math.min(maxDur, rawStart));
+      const end = Math.max(start, Math.min(maxDur, rawEnd));
+      if (end - start < 0.2) continue;
+      validClips.push({
+        source: matched.fileName,
+        start: Number(start.toFixed(3)),
+        end: Number(end.toFixed(3)),
+        reason: typeof item.reason === "string" ? item.reason.trim() : undefined,
+      });
+    }
+
+    let strategy =
+      typeof parsed.strategy === "string" && parsed.strategy.trim()
+        ? parsed.strategy.trim()
+        : "";
+
+    // Safe fallback if AI didn't produce valid clips
+    if (validClips.length === 0) {
+      for (const t of takeInfos) {
+        if (t.durationSec >= 0.2) {
+          validClips.push({
+            source: t.fileName,
+            start: 0,
+            end: Number(t.durationSec.toFixed(3)),
+            reason: "Весь дубль",
+          });
+        }
+      }
+      strategy =
+        strategy ||
+        "Дубли объединены последовательно (ИИ не вернул точные таймкоды вырезок).";
+    }
+
+    if (validClips.length === 0) {
+      throw new ReelServiceError("Не удалось определить валидные фрагменты для склейки", 400);
+    }
+
+    // 3. Splice clips with ffmpeg into combined.mov (1080x1920, 30fps, bt709, 48kHz stereo)
+    report(`Склейка ${validClips.length} фрагментов в единый мастер...`, 68);
+    const uniqueInputs: Array<{
+      take: (typeof takeInfos)[number];
+      index: number;
+    }> = [];
+    const inputIndexBySource = new Map<string, number>();
+
+    for (const clip of validClips) {
+      const key = clip.source.toLowerCase();
+      if (!inputIndexBySource.has(key)) {
+        const take = takeMap.get(key)!;
+        const idx = uniqueInputs.length;
+        uniqueInputs.push({ take, index: idx });
+        inputIndexBySource.set(key, idx);
+      }
+    }
+
+    const filterParts: string[] = [];
+    const concatInputs: string[] = [];
+
+    for (let i = 0; i < validClips.length; i++) {
+      const clip = validClips[i];
+      const key = clip.source.toLowerCase();
+      const inIdx = inputIndexBySource.get(key)!;
+      const take = takeMap.get(key)!;
+      const dur = Math.max(0.2, clip.end - clip.start);
+
+      filterParts.push(
+        `[${inIdx}:v]trim=start=${clip.start.toFixed(3)}:end=${clip.end.toFixed(3)},setpts=PTS-STARTPTS,` +
+          `scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,` +
+          `fps=30,setsar=1,format=yuv420p[v${i}]`
+      );
+      if (take.hasAudio) {
+        filterParts.push(
+          `[${inIdx}:a]atrim=start=${clip.start.toFixed(3)}:end=${clip.end.toFixed(3)},asetpts=PTS-STARTPTS,` +
+            `aresample=48000,aformat=channel_layouts=stereo[a${i}]`
+        );
+      } else {
+        filterParts.push(
+          `anullsrc=r=48000:cl=stereo,atrim=0:${dur.toFixed(3)},asetpts=PTS-STARTPTS[a${i}]`
+        );
+      }
+      concatInputs.push(`[v${i}][a${i}]`);
+    }
+
+    filterParts.push(
+      `${concatInputs.join("")}concat=n=${validClips.length}:v=1:a=1[vout][aout]`
+    );
+
+    const combinedWorkDir = path.join(dirPath, ".work", "combined");
+    fs.mkdirSync(combinedWorkDir, { recursive: true });
+    const filterFile = path.join(combinedWorkDir, ".compose_filter.txt");
+    fs.writeFileSync(filterFile, filterParts.join(";\n"), "utf8");
+
+    const combinedPath = path.join(dirPath, COMBINED_MASTER_NAME);
+    const tmpCombined = path.join(
+      combinedWorkDir,
+      `.combined.${process.pid}.${Date.now()}.mov`
+    );
+
+    const inputArgs: string[] = [];
+    for (const item of uniqueInputs) {
+      inputArgs.push("-i", item.take.mediaPath);
+    }
+
+    const encodeAttempts: string[][] = [
+      [
+        "-v",
+        "error",
+        "-y",
+        ...inputArgs,
+        "-/filter_complex",
+        filterFile,
+        "-map",
+        "[vout]",
+        "-map",
+        "[aout]",
+        "-r",
+        "30",
+        "-c:v",
+        "h264_videotoolbox",
+        "-b:v",
+        "14000k",
+        "-pix_fmt",
+        "yuv420p",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-colorspace",
+        "bt709",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "256k",
+        "-ar",
+        "48000",
+        "-movflags",
+        "+faststart",
+        tmpCombined,
+      ],
+      [
+        "-v",
+        "error",
+        "-y",
+        ...inputArgs,
+        "-/filter_complex",
+        filterFile,
+        "-map",
+        "[vout]",
+        "-map",
+        "[aout]",
+        "-r",
+        "30",
+        "-c:v",
+        "libx264",
+        "-crf",
+        "14",
+        "-preset",
+        "fast",
+        "-pix_fmt",
+        "yuv420p",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-colorspace",
+        "bt709",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "256k",
+        "-ar",
+        "48000",
+        "-movflags",
+        "+faststart",
+        tmpCombined,
+      ],
+    ];
+
+    let spliceErr: unknown = null;
+    let spliced = false;
+    try {
+      for (const args of encodeAttempts) {
+        try {
+          await runProcessQuiet("ffmpeg", args, 300_000);
+          if (fs.existsSync(tmpCombined) && fs.statSync(tmpCombined).size > 0) {
+            spliced = true;
+            break;
+          }
+        } catch (err) {
+          spliceErr = err;
+          if (fs.existsSync(tmpCombined)) {
+            try {
+              fs.unlinkSync(tmpCombined);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+      if (!spliced) {
+        throw spliceErr ?? new Error("ffmpeg не смог склеить дубли");
+      }
+
+      fs.renameSync(tmpCombined, combinedPath);
+
+      // Clear stale combined work artifacts and place upright SDR copy so reel.py skips make_sdr
+      for (const stale of [
+        "transcript.json",
+        "audio.wav",
+        "audio48k.wav",
+        "voice_deepfilternet.wav",
+        "source_sheet.jpg",
+        "sheet.jpg",
+        "source_preview.mp4",
+        "segments.json",
+        "caps.mov",
+        "caps.txt",
+        "title.png",
+        "sdr.mov",
+      ]) {
+        const p = path.join(combinedWorkDir, stale);
+        if (fs.existsSync(p)) {
+          try {
+            fs.unlinkSync(p);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      fs.copyFileSync(combinedPath, path.join(combinedWorkDir, "sdr.mov"));
+    } finally {
+      if (fs.existsSync(filterFile)) {
+        try {
+          fs.unlinkSync(filterFile);
+        } catch {
+          // ignore
+        }
+      }
+      if (fs.existsSync(tmpCombined)) {
+        try {
+          fs.unlinkSync(tmpCombined);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const plan: ReelComposePlan = {
+      strategy:
+        strategy ||
+        `Собрано из ${rawTakes.length} дублей (${validClips.length} фрагментов).`,
+      primarySource: resolvedPrimary,
+      clips: validClips,
+      sources: rawTakes,
+      outputSource: COMBINED_MASTER_NAME,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const cfgPath = path.join(dirPath, "reel.json");
+    const currentCfg = readJsonSafe<ReelConfig>(cfgPath, {});
+    writeJsonAtomic(cfgPath, {
+      ...currentCfg,
+      compose: plan,
+    });
+
+    report("Мастер-склейка готова", 85);
+    return { plan, detail: this.getProject(slug) };
+  }
+
+  startComposeTakes(
+    slug: string,
+    opts?: { primarySource?: string; instruction?: string; autoRender?: boolean }
+  ): {
+    backgroundJob: AgentBackgroundJob;
+    detail: ReelProjectDetail;
+  } {
+    const detail = this.getProject(slug);
+    const rawTakes = this.listRawSourceTakes(detail.dirPath);
+    if (rawTakes.length < 2) {
+      throw new ReelServiceError(
+        "Для компоновки нужно минимум 2 видео-исходника в проекте",
+        400
+      );
+    }
+    if (!this.backgroundManager) {
+      throw new ReelServiceError("Менеджер фоновых задач недоступен", 500);
+    }
+
+    const entry = this.backgroundManager.createJob({
+      kind: "reel_compose",
+      label: `Склейка дублей: ${detail.itemTitle || slug}`,
+      itemId: detail.itemId ?? null,
+      reelSlug: slug,
+      stage: `Подготовка ${rawTakes.length} дублей...`,
+    });
+
+    const autoRender = opts?.autoRender !== false;
+
+    void (async () => {
+      try {
+        const { plan } = await this.composeTakes(slug, {
+          primarySource: opts?.primarySource,
+          instruction: opts?.instruction,
+          onProgress: (stage, pct) => {
+            const mapped = autoRender ? Math.round((pct / 100) * 60) : Math.min(95, pct);
+            this.backgroundManager?.updateJob(entry.job.id, {
+              stage,
+              progress: mapped,
+            });
+          },
+        });
+
+        if (autoRender) {
+          const fresh = this.getProject(slug);
+          this.backgroundManager?.updateJob(entry.job.id, {
+            stage: "Сборка финального ролика из склейки...",
+            progress: 64,
+          });
+          await this.runJobAndWait(
+            slug,
+            {
+              step: "render",
+              sourceVideo: COMBINED_MASTER_NAME,
+              title: fresh.hookTitle ?? "",
+            },
+            (j) => {
+              const mapped = 64 + Math.round((j.progress / 100) * 30);
+              this.backgroundManager?.updateJob(entry.job.id, {
+                stage: j.currentStage || "Рендер видео и субтитров...",
+                progress: Math.min(94, mapped),
+              });
+            }
+          );
+
+          // Best-effort refresh AI review on the composed video
+          this.backgroundManager?.updateJob(entry.job.id, {
+            stage: "Обновляю разбор ИИ по новой склейке...",
+            progress: 96,
+          });
+          try {
+            await this.analyzeProject(slug);
+          } catch {
+            // Non-fatal
+          }
+        }
+
+        this.backgroundManager?.updateJob(entry.job.id, {
+          status: "success",
+          progress: 100,
+          stage: "Склейка готова",
+          resultText: plan.strategy,
+          finishedAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        this.backgroundManager?.updateJob(entry.job.id, {
+          status: "error",
+          stage: "Ошибка компоновки дублей",
           error: err instanceof Error ? err.message : String(err),
           finishedAt: new Date().toISOString(),
         });
@@ -2396,6 +3123,99 @@ export class ReelService {
         "UPDATE reel_analyses SET suggestions_json = ?, updated_at = ? WHERE reel_dir = ?"
       )
       .run(JSON.stringify(nextSuggestions), new Date().toISOString(), slug);
+
+    const updatedDetail = this.getProject(slug);
+    return { analysis: updatedDetail.analysis!, detail: updatedDetail };
+  }
+
+  applySuggestionsBatch(
+    slug: string,
+    input: { applyIds?: string[]; reopenIds?: string[] }
+  ): { analysis: ReelAnalysis; detail: ReelProjectDetail } {
+    const detail = this.getProject(slug);
+    const analysis = detail.analysis;
+    if (!analysis) {
+      throw new ReelServiceError("Разбор ИИ для этого ролика не найден", 404);
+    }
+
+    const applySet = new Set(
+      Array.isArray(input.applyIds)
+        ? input.applyIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+        : []
+    );
+    const reopenSet = new Set(
+      Array.isArray(input.reopenIds)
+        ? input.reopenIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+        : []
+    );
+
+    let nextLocal = deepMergeConfig(
+      {},
+      detail.localConfig as Record<string, unknown>
+    ) as ReelConfig;
+    let configChanged = false;
+    let suggestionsChanged = false;
+
+    const normText = (t: string) => t.trim().toLowerCase().replace(/\s+/g, " ");
+
+    const nextSuggestions = analysis.suggestions.map((orig) => {
+      const suggestion = { ...orig };
+
+      if (applySet.has(suggestion.id) && suggestion.status !== "applied") {
+        if (suggestion.kind === "cut" && suggestion.phrase?.trim()) {
+          const currentDrop = [...(nextLocal.cut?.drop ?? [])];
+          const targetNorm = normText(suggestion.phrase);
+          if (!currentDrop.some((d) => normText(d) === targetNorm)) {
+            currentDrop.push(suggestion.phrase.trim());
+            nextLocal = {
+              ...nextLocal,
+              cut: { ...(nextLocal.cut ?? {}), drop: currentDrop },
+            };
+            configChanged = true;
+          }
+        }
+        if (suggestion.configPatch && isPlainObject(suggestion.configPatch)) {
+          const safePatch = { ...suggestion.configPatch };
+          delete safePatch.title;
+          nextLocal = deepMergeConfig(
+            nextLocal as Record<string, unknown>,
+            safePatch
+          ) as ReelConfig;
+          configChanged = true;
+        }
+        suggestion.status = "applied";
+        suggestionsChanged = true;
+      } else if (reopenSet.has(suggestion.id) && suggestion.status !== "open") {
+        if (suggestion.kind === "cut" && suggestion.phrase?.trim()) {
+          const currentDrop = nextLocal.cut?.drop ?? [];
+          const targetNorm = normText(suggestion.phrase);
+          const filtered = currentDrop.filter((d) => normText(d) !== targetNorm);
+          if (filtered.length !== currentDrop.length) {
+            nextLocal = {
+              ...nextLocal,
+              cut: { ...(nextLocal.cut ?? {}), drop: filtered },
+            };
+            configChanged = true;
+          }
+        }
+        suggestion.status = "open";
+        suggestionsChanged = true;
+      }
+
+      return suggestion;
+    });
+
+    if (configChanged) {
+      writeJsonAtomic(path.join(detail.dirPath, "reel.json"), nextLocal);
+    }
+
+    if (suggestionsChanged) {
+      this.studioDb.db
+        .prepare(
+          "UPDATE reel_analyses SET suggestions_json = ?, updated_at = ? WHERE reel_dir = ?"
+        )
+        .run(JSON.stringify(nextSuggestions), new Date().toISOString(), slug);
+    }
 
     const updatedDetail = this.getProject(slug);
     return { analysis: updatedDetail.analysis!, detail: updatedDetail };

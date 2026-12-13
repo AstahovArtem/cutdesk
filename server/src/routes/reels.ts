@@ -93,13 +93,14 @@ export function createReelsRouter(reelService: ReelService): Router {
     }
   );
 
-  // Intake: import video from local path
+  // Intake: import one or more videos from local paths
   router.post(
     "/intake/import",
     (req: Request, res: Response, next: NextFunction) => {
       try {
         const body = (req.body ?? {}) as {
           filePath?: unknown;
+          filePaths?: unknown;
           itemId?: unknown;
           slug?: unknown;
           copyMode?: unknown;
@@ -109,8 +110,17 @@ export function createReelsRouter(reelService: ReelService): Router {
           autoProduce?: unknown;
         };
 
-        if (typeof body.filePath !== "string" || !body.filePath.trim()) {
-          res.status(400).json({ error: "Поле filePath обязательно" });
+        const pathsList: string[] = [];
+        if (Array.isArray(body.filePaths)) {
+          for (const p of body.filePaths) {
+            if (typeof p === "string" && p.trim()) pathsList.push(p.trim());
+          }
+        }
+        if (pathsList.length === 0 && typeof body.filePath === "string" && body.filePath.trim()) {
+          pathsList.push(body.filePath.trim());
+        }
+        if (pathsList.length === 0) {
+          res.status(400).json({ error: "Поле filePath или filePaths обязательно" });
           return;
         }
 
@@ -119,8 +129,8 @@ export function createReelsRouter(reelService: ReelService): Router {
             ? body.copyMode
             : undefined;
 
-        const detail = reelService.importSourceVideo({
-          filePath: body.filePath.trim(),
+        const detail = reelService.importSourceVideos({
+          filePaths: pathsList,
           itemId:
             typeof body.itemId === "string" && body.itemId.trim()
               ? body.itemId.trim()
@@ -153,16 +163,23 @@ export function createReelsRouter(reelService: ReelService): Router {
     }
   );
 
-  // Intake: upload video via multipart form
+  // Intake: upload one or more videos via multipart form
   router.post(
     "/intake/upload",
-    upload.single("video"),
+    upload.fields([
+      { name: "video", maxCount: 20 },
+      { name: "videos", maxCount: 20 },
+    ]),
     (req: Request, res: Response, next: NextFunction) => {
-      const file = req.file;
-      if (!file) {
+      const filesMap = (req.files ?? {}) as Record<string, Express.Multer.File[]>;
+      const uploadedFiles: Express.Multer.File[] = [
+        ...(filesMap.video ?? []),
+        ...(filesMap.videos ?? []),
+      ];
+      if (uploadedFiles.length === 0) {
         res
           .status(400)
-          .json({ error: "Файл видео не передан (ожидается поле video)" });
+          .json({ error: "Файл видео не передан (ожидается поле video или videos)" });
         return;
       }
 
@@ -184,9 +201,11 @@ export function createReelsRouter(reelService: ReelService): Router {
           body.autoProduce === "true" ||
           body.autoProduce === "1";
 
-        const detail = reelService.importUploadedVideo(
-          file.path,
-          file.originalname,
+        const detail = reelService.importUploadedVideos(
+          uploadedFiles.map((f) => ({
+            tempFilePath: f.path,
+            originalName: f.originalname,
+          })),
           {
             itemId:
               typeof body.itemId === "string" && body.itemId.trim()
@@ -215,11 +234,13 @@ export function createReelsRouter(reelService: ReelService): Router {
         }
         res.status(201).json(detail);
       } catch (err) {
-        // Clean up temp upload on failure
-        try {
-          if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
-        } catch {
-          // ignore
+        // Clean up temp uploads on failure
+        for (const f of uploadedFiles) {
+          try {
+            if (fs.existsSync(f.path)) fs.unlinkSync(f.path);
+          } catch {
+            // ignore
+          }
         }
         next(err);
       }
@@ -472,6 +493,91 @@ export function createReelsRouter(reelService: ReelService): Router {
           skipRender: Boolean(body.skipRender),
         });
         res.status(202).json(started);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Compose multiple raw takes into a single unified reel using AI + ffmpeg
+  router.post(
+    "/:slug/compose",
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const slug = String(req.params.slug ?? "");
+        const body = (req.body ?? {}) as {
+          primarySource?: unknown;
+          instruction?: unknown;
+          autoRender?: unknown;
+          background?: unknown;
+        };
+        const primarySource =
+          typeof body.primarySource === "string" && body.primarySource.trim()
+            ? body.primarySource.trim()
+            : undefined;
+        const instruction =
+          typeof body.instruction === "string" && body.instruction.trim()
+            ? body.instruction.trim()
+            : undefined;
+        const autoRender = body.autoRender !== false;
+
+        if (body.background === false) {
+          const result = await reelService.composeTakes(slug, {
+            primarySource,
+            instruction,
+          });
+          res.json(result);
+          return;
+        }
+
+        const started = reelService.startComposeTakes(slug, {
+          primarySource,
+          instruction,
+          autoRender,
+        });
+        res.status(202).json(started);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Remove a source video take from the reel folder
+  router.delete(
+    "/:slug/sources/:fileName",
+    (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const slug = String(req.params.slug ?? "");
+        const fileName = String(req.params.fileName ?? "");
+        const detail = reelService.deleteSourceVideo(slug, fileName);
+        res.json({ detail });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Batch apply / reopen editorial suggestions before rebuild
+  router.post(
+    "/:slug/suggestions/batch",
+    (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const slug = String(req.params.slug ?? "");
+        const body = (req.body ?? {}) as {
+          applyIds?: unknown;
+          reopenIds?: unknown;
+        };
+        const applyIds = Array.isArray(body.applyIds)
+          ? body.applyIds.filter((x): x is string => typeof x === "string")
+          : [];
+        const reopenIds = Array.isArray(body.reopenIds)
+          ? body.reopenIds.filter((x): x is string => typeof x === "string")
+          : [];
+        const result = reelService.applySuggestionsBatch(slug, {
+          applyIds,
+          reopenIds,
+        });
+        res.json(result);
       } catch (err) {
         next(err);
       }

@@ -25,6 +25,7 @@ import {
   Scissors,
   SlidersHorizontal,
   Sparkles,
+  Star,
   Terminal,
   Trash2,
   Upload,
@@ -56,6 +57,7 @@ interface StudioNativeBridge {
   revealInFinder?: (targetPath: string) => Promise<{ ok: boolean; error?: string }>;
   pickDirectory?: (defaultPath?: string) => Promise<string | null>;
   pickVideoFile?: (defaultPath?: string) => Promise<string | null>;
+  pickVideoFiles?: (defaultPath?: string) => Promise<string[]>;
 }
 
 function getStudioNative(): StudioNativeBridge | undefined {
@@ -267,6 +269,17 @@ export function MontagePage({
   const [suggestionModes, setSuggestionModes] = useState<Record<string, ReelOverlayMode>>({});
   const [suggestionDurations, setSuggestionDurations] = useState<Record<string, number>>({});
   const [focusedSuggestionId, setFocusedSuggestionId] = useState<string | null>(null);
+  const [showAppliedSuggestions, setShowAppliedSuggestions] = useState(false);
+  const [showDismissedSuggestions, setShowDismissedSuggestions] = useState(false);
+  const [rebuildModalOpen, setRebuildModalOpen] = useState(false);
+  const [rebuildSelectedIds, setRebuildSelectedIds] = useState<string[]>([]);
+  const [rebuildSubmitting, setRebuildSubmitting] = useState(false);
+  const [addingTake, setAddingTake] = useState(false);
+  const [composingTakes, setComposingTakes] = useState(false);
+  const [composeInstruction, setComposeInstruction] = useState("");
+  const [composePrimarySource, setComposePrimarySource] = useState("");
+  const [takeDragOver, setTakeDragOver] = useState(false);
+  const addTakeInputRef = useRef<HTMLInputElement | null>(null);
   const suggestionFileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingSuggestionRef = useRef<ReelEditorialSuggestion | null>(null);
 
@@ -344,12 +357,14 @@ export function MontagePage({
     }
   }, [linkedItem?.id, embedded]);
 
-  // Active background auto-produce / AI analysis job for current reel
+  // Active background auto-produce / AI analysis / multi-take compose job for current reel
   const activeBgReelJob = useMemo<AgentBackgroundJob | null>(() => {
     if (!detail?.slug) return null;
     const matching = backgroundJobs.filter(
       (j) =>
-        (j.kind === "reel_auto_produce" || j.kind === "reel_analyze") &&
+        (j.kind === "reel_auto_produce" ||
+          j.kind === "reel_analyze" ||
+          j.kind === "reel_compose") &&
         (j.reelSlug === detail.slug || (detail.itemId && j.itemId === detail.itemId))
     );
     return matching.find((j) => j.status === "running") ?? matching[0] ?? null;
@@ -569,6 +584,11 @@ export function MontagePage({
     closeJobStream();
     setLastAiRevision(null);
     setSelectedTranscriptText("");
+    setRebuildModalOpen(false);
+    setShowAppliedSuggestions(false);
+    setShowDismissedSuggestions(false);
+    setComposeInstruction("");
+    setComposePrimarySource("");
     if (!selectedSlug) {
       setDetail(null);
       return;
@@ -613,6 +633,8 @@ export function MontagePage({
           "ok",
           activeBgReelJob.kind === "reel_analyze"
             ? "Разбор ИИ готов"
+            : activeBgReelJob.kind === "reel_compose"
+            ? "Дубли скомпонованы и ролик собран"
             : "Авто-монтаж и разбор готовы"
         );
       } else if (activeBgReelJob?.status === "error" && activeBgReelJob.error) {
@@ -701,11 +723,15 @@ export function MontagePage({
     }
   };
 
-  const handleUploadFile = async (file: File) => {
+  const handleUploadFiles = async (files: File[]) => {
+    const validFiles = files.filter((f) => f && f.size > 0);
+    if (validFiles.length === 0) return;
     setUploadingFile(true);
     try {
       const form = new FormData();
-      form.append("video", file);
+      for (const file of validFiles) {
+        form.append("videos", file);
+      }
       if (uploadTargetItemId) {
         form.append("itemId", uploadTargetItemId);
       } else {
@@ -726,9 +752,13 @@ export function MontagePage({
       syncDetailState(imported);
       showToast(
         "ok",
-        autoProduceOnDrop
-          ? `Видео «${file.name}» загружено · запущен авто-монтаж`
-          : `Загружен файл «${file.name}»`
+        validFiles.length > 1
+          ? autoProduceOnDrop
+            ? `Загружено ${validFiles.length} дубля · запущена компоновка и монтаж`
+            : `Загружено ${validFiles.length} файла в проект`
+          : autoProduceOnDrop
+          ? `Видео «${validFiles[0].name}» загружено · запущен авто-монтаж`
+          : `Загружен файл «${validFiles[0].name}»`
       );
     } catch (error) {
       showToast("err", `Ошибка загрузки видео: ${error instanceof Error ? error.message : String(error)}`);
@@ -739,15 +769,17 @@ export function MontagePage({
 
   const handlePickDiskVideo = async () => {
     const native = getStudioNative();
-    if (native?.pickVideoFile) {
-      const picked = await native.pickVideoFile(settings?.downloadsDir);
-      if (picked) {
-        setImportingPath(picked);
+    if (native?.pickVideoFiles || native?.pickVideoFile) {
+      const pickedPaths = native.pickVideoFiles
+        ? await native.pickVideoFiles(settings?.downloadsDir)
+        : await native.pickVideoFile!(settings?.downloadsDir).then((p) => (p ? [p] : []));
+      if (pickedPaths && pickedPaths.length > 0) {
+        setImportingPath(pickedPaths[0]);
         try {
           const imported = await apiJson<ReelProjectDetail>("/api/reels/intake/import", {
             method: "POST",
             body: JSON.stringify({
-              filePath: picked,
+              filePaths: pickedPaths,
               itemId: uploadTargetItemId || undefined,
               slug: uploadTargetSlug.trim() || undefined,
               copyMode: "copy",
@@ -763,9 +795,13 @@ export function MontagePage({
           syncDetailState(imported);
           showToast(
             "ok",
-            autoProduceOnDrop
-              ? `Видео «${basename(picked)}» добавлено · запущен авто-монтаж`
-              : `Видео «${basename(picked)}» добавлено`
+            pickedPaths.length > 1
+              ? autoProduceOnDrop
+                ? `Добавлено ${pickedPaths.length} дубля · запущена компоновка и монтаж`
+                : `Добавлено ${pickedPaths.length} дубля`
+              : autoProduceOnDrop
+              ? `Видео «${basename(pickedPaths[0])}» добавлено · запущен авто-монтаж`
+              : `Видео «${basename(pickedPaths[0])}» добавлено`
           );
         } catch (error) {
           showToast("err", `Ошибка импорта: ${error instanceof Error ? error.message : String(error)}`);
@@ -774,6 +810,7 @@ export function MontagePage({
         }
         return;
       }
+      return;
     }
     uploadInputRef.current?.click();
   };
@@ -781,9 +818,129 @@ export function MontagePage({
   const handleDropFiles = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragOver(false);
-    const file = e.dataTransfer.files?.[0];
-    if (file) {
-      void handleUploadFile(file);
+    const files = Array.from(e.dataTransfer.files ?? []);
+    if (files.length > 0) {
+      void handleUploadFiles(files);
+    }
+  };
+
+  const handleAddTakesUpload = async (files: File[]) => {
+    if (!detail) return;
+    const validFiles = files.filter((f) => f && f.size > 0);
+    if (validFiles.length === 0) return;
+    setAddingTake(true);
+    try {
+      const form = new FormData();
+      for (const file of validFiles) {
+        form.append("videos", file);
+      }
+      form.append("slug", detail.slug);
+      const updated = await apiJson<ReelProjectDetail>("/api/reels/intake/upload", {
+        method: "POST",
+        body: form,
+      });
+      await loadProjects(updated.slug);
+      syncDetailState(updated, true);
+      setMediaCacheBust(Date.now());
+      showToast(
+        "ok",
+        validFiles.length > 1
+          ? `Добавлено ${validFiles.length} дубля · нажмите «Скомпоновать»`
+          : `Дубль «${validFiles[0].name}» добавлен · нажмите «Скомпоновать»`
+      );
+    } catch (error) {
+      showToast(
+        "err",
+        `Не удалось добавить дубль: ${error instanceof Error ? error.message : String(error)}`
+      );
+    } finally {
+      setAddingTake(false);
+    }
+  };
+
+  const handleAddTakesPick = async () => {
+    if (!detail) return;
+    const native = getStudioNative();
+    if (native?.pickVideoFiles || native?.pickVideoFile) {
+      const pickedPaths = native.pickVideoFiles
+        ? await native.pickVideoFiles(settings?.downloadsDir)
+        : await native.pickVideoFile!(settings?.downloadsDir).then((p) => (p ? [p] : []));
+      if (!pickedPaths || pickedPaths.length === 0) return;
+      setAddingTake(true);
+      try {
+        const updated = await apiJson<ReelProjectDetail>("/api/reels/intake/import", {
+          method: "POST",
+          body: JSON.stringify({
+            filePaths: pickedPaths,
+            slug: detail.slug,
+            copyMode: "copy",
+          }),
+        });
+        await loadProjects(updated.slug);
+        syncDetailState(updated, true);
+        setMediaCacheBust(Date.now());
+        showToast(
+          "ok",
+          pickedPaths.length > 1
+            ? `Добавлено ${pickedPaths.length} дубля · нажмите «Скомпоновать»`
+            : `Дубль «${basename(pickedPaths[0])}» добавлен · нажмите «Скомпоновать»`
+        );
+      } catch (error) {
+        showToast(
+          "err",
+          `Не удалось добавить дубль: ${error instanceof Error ? error.message : String(error)}`
+        );
+      } finally {
+        setAddingTake(false);
+      }
+      return;
+    }
+    addTakeInputRef.current?.click();
+  };
+
+  const handleComposeTakes = async (effectivePrimary?: string) => {
+    if (!detail) return;
+    setComposingTakes(true);
+    try {
+      await apiJson<{ backgroundJob: AgentBackgroundJob; detail: ReelProjectDetail }>(
+        `/api/reels/${encodeURIComponent(detail.slug)}/compose`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            primarySource: effectivePrimary || composePrimarySource || undefined,
+            instruction: composeInstruction.trim() || undefined,
+            autoRender: true,
+          }),
+        }
+      );
+      await onRefreshJobs?.();
+      showToast("info", "Компоновка дублей и сборка ролика запущены в фоне...");
+    } catch (error) {
+      showToast(
+        "err",
+        `Не удалось запустить компоновку: ${error instanceof Error ? error.message : String(error)}`
+      );
+    } finally {
+      setComposingTakes(false);
+    }
+  };
+
+  const handleDeleteTake = async (fileName: string) => {
+    if (!detail) return;
+    try {
+      const res = await apiJson<{ detail: ReelProjectDetail }>(
+        `/api/reels/${encodeURIComponent(detail.slug)}/sources/${encodeURIComponent(fileName)}`,
+        { method: "DELETE" }
+      );
+      await loadProjects(res.detail.slug);
+      syncDetailState(res.detail, true);
+      setMediaCacheBust(Date.now());
+      showToast("info", `Удалён файл «${fileName}»`);
+    } catch (error) {
+      showToast(
+        "err",
+        `Не удалось удалить файл: ${error instanceof Error ? error.message : String(error)}`
+      );
     }
   };
 
@@ -951,6 +1108,83 @@ export function MontagePage({
       showToast("err", `Ошибка: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       setSuggestionBusyId(null);
+    }
+  };
+
+  const isSuggestionAutoApplicable = (sug: ReelEditorialSuggestion): boolean => {
+    if (sug.kind === "cut") return Boolean(sug.phrase?.trim());
+    if (sug.kind === "framing" || sug.kind === "pacing") {
+      return Boolean(sug.configPatch && Object.keys(sug.configPatch).length > 0);
+    }
+    return false;
+  };
+
+  const openRebuildModal = () => {
+    const suggestions = detail?.analysis?.suggestions ?? [];
+    const appliedIds = suggestions
+      .filter((s) => s.status === "applied")
+      .map((s) => s.id);
+    setRebuildSelectedIds(appliedIds);
+    setRebuildModalOpen(true);
+  };
+
+  const toggleRebuildSelection = (id: string) => {
+    setRebuildSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const handleConfirmRebuild = async () => {
+    if (!detail) return;
+    setRebuildSubmitting(true);
+    try {
+      if (configDirty) {
+        const saved = await handleSaveConfig({ silent: true });
+        if (!saved) {
+          setRebuildSubmitting(false);
+          return;
+        }
+      }
+
+      const suggestions = detail.analysis?.suggestions ?? [];
+      const selectedSet = new Set(rebuildSelectedIds);
+      const applyIds = suggestions
+        .filter(
+          (s) =>
+            s.status === "open" &&
+            isSuggestionAutoApplicable(s) &&
+            selectedSet.has(s.id)
+        )
+        .map((s) => s.id);
+      const reopenIds = suggestions
+        .filter(
+          (s) =>
+            s.status === "applied" &&
+            s.kind === "cut" &&
+            !selectedSet.has(s.id)
+        )
+        .map((s) => s.id);
+
+      if (applyIds.length > 0 || reopenIds.length > 0) {
+        const res = await apiJson<{ analysis: ReelAnalysis; detail: ReelProjectDetail }>(
+          `/api/reels/${encodeURIComponent(detail.slug)}/suggestions/batch`,
+          {
+            method: "POST",
+            body: JSON.stringify({ applyIds, reopenIds }),
+          }
+        );
+        syncDetailState(res.detail, true);
+      }
+
+      setRebuildModalOpen(false);
+      await handleRunStep("render", false);
+    } catch (error) {
+      showToast(
+        "err",
+        `Не удалось применить правки: ${error instanceof Error ? error.message : String(error)}`
+      );
+    } finally {
+      setRebuildSubmitting(false);
     }
   };
 
@@ -1279,9 +1513,12 @@ export function MontagePage({
 
   const activeDropList = localConfig.cut?.drop ?? detail?.localConfig?.cut?.drop ?? [];
   const activeOverlays: ReelOverlay[] = detail?.localConfig?.overlays ?? [];
-  const openSuggestionsCount = (detail?.analysis?.suggestions ?? []).filter(
-    (s) => s.status === "open"
-  ).length;
+  const allSuggestions = detail?.analysis?.suggestions ?? [];
+  const openSuggestions = allSuggestions.filter((s) => s.status === "open");
+  const appliedSuggestions = allSuggestions.filter((s) => s.status === "applied");
+  const dismissedSuggestions = allSuggestions.filter((s) => s.status === "dismissed");
+  const selectableOpenSuggestions = openSuggestions.filter(isSuggestionAutoApplicable);
+  const openSuggestionsCount = openSuggestions.length;
   const localFixEntries = Object.entries(localConfig.fixes ?? {});
 
   const zoomEnabled = (effectiveConfig.zoom?.punch ?? 1.15) > 1.001;
@@ -1426,11 +1663,12 @@ export function MontagePage({
             <input
               ref={uploadInputRef}
               type="file"
+              multiple
               accept="video/*,.mov,.mp4,.m4v"
               className="hidden"
               onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) void handleUploadFile(f);
+                const files = Array.from(e.target.files ?? []);
+                if (files.length > 0) void handleUploadFiles(files);
                 e.target.value = "";
               }}
             />
@@ -1831,26 +2069,226 @@ export function MontagePage({
                 )}
               </div>
 
-              {/* Multiple source video selector when on source tab */}
-              {mediaTab === "source" && detail.sourceVideos.length > 1 && (
-                <div className="mb-3 flex items-center gap-2 text-xs">
-                  <span className="text-slate-400">Файл исходника:</span>
-                  <select
-                    value={selectedSourceVideo}
-                    onChange={(e) => {
-                      setSelectedSourceVideo(e.target.value);
-                      setMediaCacheBust(Date.now());
-                    }}
-                    className="flex-1 rounded-lg border border-[#263656] bg-[#0f172a] px-2.5 py-1 text-xs text-slate-200"
-                  >
-                    {detail.sourceVideos.map((v) => (
-                      <option key={v} value={v}>
-                        {basename(v)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
+              {/* Multi-take manager & smart compose bar */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setTakeDragOver(true);
+                }}
+                onDragLeave={() => setTakeDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setTakeDragOver(false);
+                  const files = Array.from(e.dataTransfer.files ?? []);
+                  if (files.length > 0) void handleAddTakesUpload(files);
+                }}
+                className={`mb-3 rounded-xl border p-2.5 space-y-2 transition ${
+                  takeDragOver
+                    ? "border-amber-400 bg-amber-400/10"
+                    : "border-white/[0.08] bg-[#0f172a]"
+                }`}
+              >
+                <input
+                  ref={addTakeInputRef}
+                  type="file"
+                  multiple
+                  accept="video/*,.mov,.mp4,.m4v"
+                  className="hidden"
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files ?? []);
+                    if (files.length > 0) void handleAddTakesUpload(files);
+                    e.target.value = "";
+                  }}
+                />
+
+                {(() => {
+                  const rawTakes = detail.sourceVideos
+                    .filter((v) => basename(v).toLowerCase() !== "combined.mov")
+                    .sort((a, b) =>
+                      basename(a).localeCompare(basename(b), undefined, { numeric: true })
+                    );
+                  const hasCombined = detail.sourceVideos.some(
+                    (v) => basename(v).toLowerCase() === "combined.mov"
+                  );
+                  const composePlan = detail.localConfig?.compose;
+                  const savedPrimary = composePlan?.primarySource
+                    ? rawTakes.find(
+                        (v) =>
+                          basename(v).toLowerCase() ===
+                          basename(composePlan.primarySource!).toLowerCase()
+                      )
+                    : undefined;
+                  const activePrimary =
+                    rawTakes.find(
+                      (v) => basename(v).toLowerCase() === basename(composePrimarySource).toLowerCase()
+                    ) ??
+                    savedPrimary ??
+                    rawTakes[0] ??
+                    "";
+
+                  return (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                          Исходники ({rawTakes.length})
+                        </span>
+                        <button
+                          type="button"
+                          data-testid="add-reel-take-btn"
+                          disabled={addingTake || isJobActive || isBgReelRunning}
+                          onClick={() => void handleAddTakesPick()}
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-amber-400/50 hover:text-white disabled:opacity-50 cursor-pointer"
+                        >
+                          {addingTake ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Plus className="h-3 w-3" />
+                          )}
+                          Добавить дубль
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {rawTakes.map((v) => {
+                          const name = basename(v);
+                          const isSelected = selectedSourceVideo === v && mediaTab === "source";
+                          const isPrimary = rawTakes.length >= 2 && v === activePrimary;
+                          return (
+                            <div
+                              key={v}
+                              className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition ${
+                                isPrimary
+                                  ? "border-amber-400/50 bg-amber-400/12 text-amber-100"
+                                  : isSelected
+                                  ? "border-sky-400/50 bg-sky-500/12 text-sky-200"
+                                  : "border-white/[0.08] bg-[#131e33] text-slate-300"
+                              }`}
+                            >
+                              {rawTakes.length >= 2 && (
+                                <button
+                                  type="button"
+                                  data-testid={`set-primary-take-${name}`}
+                                  onClick={() => setComposePrimarySource(name)}
+                                  className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-semibold transition cursor-pointer ${
+                                    isPrimary
+                                      ? "bg-amber-400/20 text-amber-300"
+                                      : "text-slate-400 hover:bg-white/[0.06] hover:text-amber-300"
+                                  }`}
+                                  title={isPrimary ? "Основное видео" : "Сделать основным"}
+                                >
+                                  <Star
+                                    className={`h-2.5 w-2.5 ${isPrimary ? "fill-amber-300 text-amber-300" : ""}`}
+                                  />
+                                  {isPrimary ? "Основное" : "Дубль"}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedSourceVideo(v);
+                                  setMediaTab("source");
+                                  setMediaCacheBust(Date.now());
+                                }}
+                                className="max-w-[130px] truncate hover:text-white cursor-pointer"
+                                title={name}
+                              >
+                                {name}
+                              </button>
+                              {detail.sourceVideos.length > 1 && (
+                                <button
+                                  type="button"
+                                  disabled={isJobActive || isBgReelRunning}
+                                  onClick={() => void handleDeleteTake(name)}
+                                  className="text-slate-500 hover:text-rose-300 cursor-pointer disabled:opacity-40"
+                                  title="Удалить файл"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+
+                        {hasCombined && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const combinedFile = detail.sourceVideos.find(
+                                (v) => basename(v).toLowerCase() === "combined.mov"
+                              );
+                              if (combinedFile) {
+                                setSelectedSourceVideo(combinedFile);
+                                setMediaTab("source");
+                                setMediaCacheBust(Date.now());
+                              }
+                            }}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium cursor-pointer transition ${
+                              basename(selectedSourceVideo).toLowerCase() === "combined.mov" &&
+                              mediaTab === "source"
+                                ? "border-emerald-400/60 bg-emerald-500/15 text-emerald-200"
+                                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400/50"
+                            }`}
+                          >
+                            <Layers className="h-3 w-3" />
+                            Склейка
+                          </button>
+                        )}
+                      </div>
+
+                      {rawTakes.length >= 2 && (
+                        <div className="pt-1.5 space-y-1.5 border-t border-white/[0.06]">
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              data-testid="compose-takes-instruction"
+                              value={composeInstruction}
+                              onChange={(e) => setComposeInstruction(e.target.value)}
+                              placeholder="Подсказка (опц.): напр., заменить начало дублем"
+                              className="h-7.5 min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-[#131e33] px-2.5 text-[11.5px] text-slate-100 placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              data-testid="compose-takes-btn"
+                              disabled={composingTakes || isJobActive || isBgReelRunning}
+                              onClick={() => void handleComposeTakes(basename(activePrimary))}
+                              className="inline-flex h-7.5 shrink-0 items-center gap-1.5 rounded-lg bg-amber-400 px-2.5 text-[11.5px] font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
+                            >
+                              {composingTakes ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Sparkles className="h-3.5 w-3.5" />
+                              )}
+                              Скомпоновать
+                            </button>
+                          </div>
+
+                          {composePlan && composePlan.clips.length > 0 && (
+                            <div
+                              data-testid="compose-plan-summary"
+                              className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-2.5 py-2 space-y-1.5"
+                            >
+                              <p className="text-[11px] leading-snug text-emerald-200/90">
+                                {composePlan.strategy}
+                              </p>
+                              <div className="flex flex-wrap gap-1">
+                                {composePlan.clips.map((c, idx) => (
+                                  <span
+                                    key={`${c.source}-${c.start}-${idx}`}
+                                    title={c.reason || ""}
+                                    className="rounded bg-[#0f172a] border border-white/[0.08] px-1.5 py-0.5 text-[10px] text-slate-300"
+                                  >
+                                    {basename(c.source)} {formatTimestamp(c.start)}–{formatTimestamp(c.end)}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
 
               {/* 9:16 Stage */}
               <div className="mx-auto flex aspect-[9/16] max-h-[600px] w-full items-center justify-center overflow-hidden rounded-xl border border-[#263656] bg-[#070c17]">
@@ -2438,12 +2876,13 @@ export function MontagePage({
                       <div className="space-y-2.5">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                            Советы редактора ({detail.analysis.suggestions.length})
+                            Советы редактора ({openSuggestions.length})
                           </span>
                           <button
                             type="button"
+                            data-testid="reel-rebuild-with-fixes-btn"
                             disabled={isJobActive || isBgReelRunning}
-                            onClick={() => void handleRunStep("render", true)}
+                            onClick={openRebuildModal}
                             className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
                           >
                             <Wand2 className="h-3.5 w-3.5" />
@@ -2451,271 +2890,327 @@ export function MontagePage({
                           </button>
                         </div>
 
-                        {detail.analysis.suggestions.length === 0 ? (
-                          <div className="rounded-xl border border-dashed border-[#263656] bg-[#0f172a] p-4 text-center text-xs text-slate-400">
-                            Критичных правок нет — ролик уже смотрится бодро.
-                          </div>
-                        ) : (
-                          <div className="space-y-2.5">
-                            {detail.analysis.suggestions.map((sug) => {
-                              const meta = SUGGESTION_KIND_META[sug.kind] ?? SUGGESTION_KIND_META.hook_tip;
-                              const isBusy = suggestionBusyId === sug.id;
-                              const isApplied = sug.status === "applied";
-                              const isDismissed = sug.status === "dismissed";
-                              const linkedOverlay = sug.appliedOverlayId
-                                ? activeOverlays.find((o) => o.id === sug.appliedOverlayId)
-                                : null;
-                              const chosenMode =
-                                suggestionModes[sug.id] ?? sug.overlayMode ?? "card";
-                              const chosenDur =
-                                suggestionDurations[sug.id] ?? sug.durationSec ?? 4;
+                        {(() => {
+                          const renderSuggestionCard = (sug: ReelEditorialSuggestion) => {
+                            const meta = SUGGESTION_KIND_META[sug.kind] ?? SUGGESTION_KIND_META.hook_tip;
+                            const isBusy = suggestionBusyId === sug.id;
+                            const isApplied = sug.status === "applied";
+                            const isDismissed = sug.status === "dismissed";
+                            const linkedOverlay = sug.appliedOverlayId
+                              ? activeOverlays.find((o) => o.id === sug.appliedOverlayId)
+                              : null;
+                            const chosenMode =
+                              suggestionModes[sug.id] ?? sug.overlayMode ?? "card";
+                            const chosenDur =
+                              suggestionDurations[sug.id] ?? sug.durationSec ?? 4;
 
-                              return (
-                                <div
-                                  key={sug.id}
-                                  data-testid={`reel-suggestion-${sug.id}`}
-                                  tabIndex={sug.kind === "screenshot" ? 0 : undefined}
-                                  onFocus={() => setFocusedSuggestionId(sug.id)}
-                                  onPaste={(e) => {
-                                    if (sug.kind === "screenshot") {
-                                      void handleSuggestionPaste(e, sug);
-                                    }
-                                  }}
-                                  className={`rounded-xl border p-3.5 space-y-2.5 transition ${
-                                    isDismissed
-                                      ? "border-white/[0.05] bg-[#0d1424]/50 opacity-55"
-                                      : isApplied
-                                      ? "border-emerald-500/35 bg-emerald-500/8"
-                                      : focusedSuggestionId === sug.id && sug.kind === "screenshot"
-                                      ? "border-amber-400/50 bg-[#0f172a]"
-                                      : "border-[#263656] bg-[#0f172a]"
-                                  }`}
-                                >
-                                  <div className="flex items-start justify-between gap-2">
-                                    <div className="flex flex-wrap items-center gap-2 min-w-0">
-                                      <span
-                                        className={`rounded-md border px-2 py-0.5 text-[10.5px] font-semibold ${meta.badgeClass}`}
-                                      >
-                                        {meta.label}
+                            return (
+                              <div
+                                key={sug.id}
+                                data-testid={`reel-suggestion-${sug.id}`}
+                                tabIndex={sug.kind === "screenshot" ? 0 : undefined}
+                                onFocus={() => setFocusedSuggestionId(sug.id)}
+                                onPaste={(e) => {
+                                  if (sug.kind === "screenshot") {
+                                    void handleSuggestionPaste(e, sug);
+                                  }
+                                }}
+                                className={`rounded-xl border p-3.5 space-y-2.5 transition ${
+                                  isDismissed
+                                    ? "border-white/[0.05] bg-[#0d1424]/50 opacity-55"
+                                    : isApplied
+                                    ? "border-emerald-500/35 bg-emerald-500/8"
+                                    : focusedSuggestionId === sug.id && sug.kind === "screenshot"
+                                    ? "border-amber-400/50 bg-[#0f172a]"
+                                    : "border-[#263656] bg-[#0f172a]"
+                                }`}
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                    <span
+                                      className={`rounded-md border px-2 py-0.5 text-[10.5px] font-semibold ${meta.badgeClass}`}
+                                    >
+                                      {meta.label}
+                                    </span>
+                                    <span className="text-xs font-semibold text-white">
+                                      {sug.title}
+                                    </span>
+                                    {isApplied && (
+                                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-300">
+                                        <Check className="h-3 w-3" />
+                                        Применено
                                       </span>
-                                      <span className="text-xs font-semibold text-white">
-                                        {sug.title}
-                                      </span>
-                                      {isApplied && (
-                                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-300">
-                                          <Check className="h-3 w-3" />
-                                          Применено
-                                        </span>
-                                      )}
-                                    </div>
-
-                                    <div className="flex items-center gap-1 shrink-0">
-                                      {isDismissed ? (
-                                        <button
-                                          type="button"
-                                          disabled={isBusy}
-                                          onClick={() => void handleSuggestionAction(sug.id, "reopen")}
-                                          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-slate-400 hover:text-white cursor-pointer"
-                                        >
-                                          <RotateCcw className="h-3 w-3" />
-                                          Вернуть
-                                        </button>
-                                      ) : (
-                                        <button
-                                          type="button"
-                                          disabled={isBusy}
-                                          onClick={() => void handleSuggestionAction(sug.id, "dismiss")}
-                                          className="rounded-md p-1 text-slate-500 hover:text-slate-200 cursor-pointer"
-                                          title="Скрыть совет"
-                                        >
-                                          <X className="h-3.5 w-3.5" />
-                                        </button>
-                                      )}
-                                    </div>
+                                    )}
                                   </div>
 
-                                  {sug.reason && (
-                                    <p className="text-xs leading-relaxed text-slate-300">
-                                      {sug.reason}
-                                    </p>
-                                  )}
-
-                                  {sug.phrase && (
-                                    <div className="rounded-lg border border-white/[0.06] bg-[#131e33] px-2.5 py-1.5 text-[11.5px] text-slate-300">
-                                      <span className="text-slate-500">Фраза: </span>
-                                      «{sug.phrase}»
-                                    </div>
-                                  )}
-
-                                  {sug.kind === "screenshot" && sug.screenshotIdea && (
-                                    <div className="text-[11.5px] text-amber-200/90">
-                                      Что показать: {sug.screenshotIdea}
-                                    </div>
-                                  )}
-
-                                  {/* Linked screenshot preview if already attached */}
-                                  {linkedOverlay && (
-                                    <div className="flex items-center justify-between gap-3 rounded-lg border border-emerald-500/25 bg-[#101c2e] p-2">
-                                      <div className="flex items-center gap-2.5 min-w-0">
-                                        <img
-                                          src={`/api/reels/${encodeURIComponent(detail.slug)}/media/overlay?file=${encodeURIComponent(basename(linkedOverlay.file))}&t=${mediaCacheBust}`}
-                                          alt=""
-                                          className="h-12 w-12 rounded-md object-cover bg-black border border-white/[0.08]"
-                                        />
-                                        <div className="text-[11px] text-slate-300 truncate">
-                                          <div className="font-medium text-emerald-300">
-                                            {linkedOverlay.mode === "fullscreen" ? "На весь экран" : "Карточка"} · {linkedOverlay.duration ?? 4}с
-                                          </div>
-                                          <div className="text-slate-400 truncate">
-                                            {linkedOverlay.at_phrase || "По таймкоду"}
-                                          </div>
-                                        </div>
-                                      </div>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    {isDismissed ? (
                                       <button
                                         type="button"
-                                        onClick={() => void handleDeleteOverlay(linkedOverlay.id)}
-                                        className="rounded-md p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-300 cursor-pointer"
-                                        title="Убрать скриншот"
+                                        disabled={isBusy}
+                                        onClick={() => void handleSuggestionAction(sug.id, "reopen")}
+                                        className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-slate-400 hover:text-white cursor-pointer"
                                       >
-                                        <Trash2 className="h-3.5 w-3.5" />
+                                        <RotateCcw className="h-3 w-3" />
+                                        Вернуть
                                       </button>
-                                    </div>
-                                  )}
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => void handleSuggestionAction(sug.id, "dismiss")}
+                                        className="rounded-md p-1 text-slate-500 hover:text-slate-200 cursor-pointer"
+                                        title="Скрыть совет"
+                                      >
+                                        <X className="h-3.5 w-3.5" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
 
-                                  {/* Action bar */}
-                                  {!isDismissed && (
-                                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                                      {sug.kind === "cut" && sug.phrase && (
+                                {sug.reason && (
+                                  <p className="text-xs leading-relaxed text-slate-300">
+                                    {sug.reason}
+                                  </p>
+                                )}
+
+                                {sug.phrase && (
+                                  <div className="rounded-lg border border-white/[0.06] bg-[#131e33] px-2.5 py-1.5 text-[11.5px] text-slate-300">
+                                    <span className="text-slate-500">Фраза: </span>
+                                    «{sug.phrase}»
+                                  </div>
+                                )}
+
+                                {sug.kind === "screenshot" && sug.screenshotIdea && (
+                                  <div className="text-[11.5px] text-amber-200/90">
+                                    Что показать: {sug.screenshotIdea}
+                                  </div>
+                                )}
+
+                                {/* Linked screenshot preview if already attached */}
+                                {linkedOverlay && (
+                                  <div className="flex items-center justify-between gap-3 rounded-lg border border-emerald-500/25 bg-[#101c2e] p-2">
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                      <img
+                                        src={`/api/reels/${encodeURIComponent(detail.slug)}/media/overlay?file=${encodeURIComponent(basename(linkedOverlay.file))}&t=${mediaCacheBust}`}
+                                        alt=""
+                                        className="h-12 w-12 rounded-md object-cover bg-black border border-white/[0.08]"
+                                      />
+                                      <div className="text-[11px] text-slate-300 truncate">
+                                        <div className="font-medium text-emerald-300">
+                                          {linkedOverlay.mode === "fullscreen" ? "На весь экран" : "Карточка"} · {linkedOverlay.duration ?? 4}с
+                                        </div>
+                                        <div className="text-slate-400 truncate">
+                                          {linkedOverlay.at_phrase || "По таймкоду"}
+                                        </div>
+                                      </div>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDeleteOverlay(linkedOverlay.id)}
+                                      className="rounded-md p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-300 cursor-pointer"
+                                      title="Убрать скриншот"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
+                                )}
+
+                                {/* Action bar */}
+                                {!isDismissed && (
+                                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                    {sug.kind === "cut" && sug.phrase && (
+                                      <button
+                                        type="button"
+                                        data-testid={`reel-suggestion-apply-${sug.id}`}
+                                        disabled={isBusy}
+                                        onClick={() =>
+                                          void handleSuggestionAction(
+                                            sug.id,
+                                            isApplied ? "reopen" : "apply"
+                                          )
+                                        }
+                                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                                          isApplied
+                                            ? "border border-white/[0.1] bg-[#131e33] text-slate-300 hover:text-white"
+                                            : "bg-rose-500/20 border border-rose-500/40 text-rose-200 hover:bg-rose-500/30"
+                                        }`}
+                                      >
+                                        {isBusy ? (
+                                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                        ) : isApplied ? (
+                                          <RotateCcw className="h-3.5 w-3.5" />
+                                        ) : (
+                                          <Scissors className="h-3.5 w-3.5" />
+                                        )}
+                                        {isApplied ? "Вернуть фразу" : "Вырезать"}
+                                      </button>
+                                    )}
+
+                                    {sug.kind === "screenshot" && !linkedOverlay && (
+                                      <>
+                                        <div className="inline-flex rounded-lg border border-[#263656] bg-[#131e33] p-0.5 text-[11px]">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setSuggestionModes((prev) => ({
+                                                ...prev,
+                                                [sug.id]: "card",
+                                              }))
+                                            }
+                                            className={`rounded-md px-2 py-0.5 cursor-pointer ${
+                                              chosenMode === "card"
+                                                ? "bg-[#263656] text-white"
+                                                : "text-slate-400 hover:text-slate-200"
+                                            }`}
+                                          >
+                                            Карточка
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setSuggestionModes((prev) => ({
+                                                ...prev,
+                                                [sug.id]: "fullscreen",
+                                              }))
+                                            }
+                                            className={`rounded-md px-2 py-0.5 cursor-pointer ${
+                                              chosenMode === "fullscreen"
+                                                ? "bg-[#263656] text-white"
+                                                : "text-slate-400 hover:text-slate-200"
+                                            }`}
+                                          >
+                                            Весь экран
+                                          </button>
+                                        </div>
+
+                                        <select
+                                          aria-label="Длительность показа"
+                                          value={chosenDur}
+                                          onChange={(e) =>
+                                            setSuggestionDurations((prev) => ({
+                                              ...prev,
+                                              [sug.id]: Number(e.target.value),
+                                            }))
+                                          }
+                                          className="h-7 rounded-lg border border-[#263656] bg-[#131e33] px-2 text-[11px] text-slate-200"
+                                        >
+                                          {[2.5, 3, 4, 5, 6].map((sec) => (
+                                            <option key={sec} value={sec}>
+                                              {sec} сек
+                                            </option>
+                                          ))}
+                                        </select>
+
                                         <button
                                           type="button"
-                                          data-testid={`reel-suggestion-apply-${sug.id}`}
+                                          data-testid={`reel-suggestion-screenshot-${sug.id}`}
                                           disabled={isBusy}
-                                          onClick={() =>
-                                            void handleSuggestionAction(
-                                              sug.id,
-                                              isApplied ? "reopen" : "apply"
-                                            )
-                                          }
-                                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
-                                            isApplied
-                                              ? "border border-white/[0.1] bg-[#131e33] text-slate-300 hover:text-white"
-                                              : "bg-rose-500/20 border border-rose-500/40 text-rose-200 hover:bg-rose-500/30"
-                                          }`}
+                                          onClick={() => {
+                                            pendingSuggestionRef.current = sug;
+                                            suggestionFileInputRef.current?.click();
+                                          }}
+                                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400/18 border border-amber-400/40 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-400/28 disabled:opacity-50 cursor-pointer"
                                         >
                                           {isBusy ? (
                                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                          ) : isApplied ? (
-                                            <RotateCcw className="h-3.5 w-3.5" />
                                           ) : (
-                                            <Scissors className="h-3.5 w-3.5" />
+                                            <ImageIcon className="h-3.5 w-3.5" />
                                           )}
-                                          {isApplied ? "Вернуть фразу" : "Вырезать"}
+                                          Вставить скрин
+                                        </button>
+                                        <span className="text-[11px] text-slate-500">
+                                          или кликни и Cmd+V
+                                        </span>
+                                      </>
+                                    )}
+
+                                    {(sug.kind === "framing" || sug.kind === "pacing") &&
+                                      sug.configPatch &&
+                                      Object.keys(sug.configPatch).length > 0 && (
+                                        <button
+                                          type="button"
+                                          data-testid={`reel-suggestion-apply-${sug.id}`}
+                                          disabled={isBusy || isApplied}
+                                          onClick={() => void handleSuggestionAction(sug.id, "apply")}
+                                          className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500/20 border border-sky-500/40 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/30 disabled:opacity-50 cursor-pointer"
+                                        >
+                                          {isBusy ? (
+                                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                          ) : (
+                                            <Check className="h-3.5 w-3.5" />
+                                          )}
+                                          {isApplied ? "Применено" : "Применить"}
                                         </button>
                                       )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          };
 
-                                      {sug.kind === "screenshot" && !linkedOverlay && (
-                                        <>
-                                          <div className="inline-flex rounded-lg border border-[#263656] bg-[#131e33] p-0.5 text-[11px]">
-                                            <button
-                                              type="button"
-                                              onClick={() =>
-                                                setSuggestionModes((prev) => ({
-                                                  ...prev,
-                                                  [sug.id]: "card",
-                                                }))
-                                              }
-                                              className={`rounded-md px-2 py-0.5 cursor-pointer ${
-                                                chosenMode === "card"
-                                                  ? "bg-[#263656] text-white"
-                                                  : "text-slate-400 hover:text-slate-200"
-                                              }`}
-                                            >
-                                              Карточка
-                                            </button>
-                                            <button
-                                              type="button"
-                                              onClick={() =>
-                                                setSuggestionModes((prev) => ({
-                                                  ...prev,
-                                                  [sug.id]: "fullscreen",
-                                                }))
-                                              }
-                                              className={`rounded-md px-2 py-0.5 cursor-pointer ${
-                                                chosenMode === "fullscreen"
-                                                  ? "bg-[#263656] text-white"
-                                                  : "text-slate-400 hover:text-slate-200"
-                                              }`}
-                                            >
-                                              Весь экран
-                                            </button>
-                                          </div>
+                          return (
+                            <>
+                              {openSuggestions.length === 0 ? (
+                                <div className="rounded-xl border border-dashed border-[#263656] bg-[#0f172a] p-4 text-center text-xs text-slate-400">
+                                  {allSuggestions.length === 0
+                                    ? "Критичных правок нет — ролик уже смотрится бодро."
+                                    : "Открытых советов не осталось."}
+                                </div>
+                              ) : (
+                                <div className="space-y-2.5">
+                                  {openSuggestions.map(renderSuggestionCard)}
+                                </div>
+                              )}
 
-                                          <select
-                                            aria-label="Длительность показа"
-                                            value={chosenDur}
-                                            onChange={(e) =>
-                                              setSuggestionDurations((prev) => ({
-                                                ...prev,
-                                                [sug.id]: Number(e.target.value),
-                                              }))
-                                            }
-                                            className="h-7 rounded-lg border border-[#263656] bg-[#131e33] px-2 text-[11px] text-slate-200"
-                                          >
-                                            {[2.5, 3, 4, 5, 6].map((sec) => (
-                                              <option key={sec} value={sec}>
-                                                {sec} сек
-                                              </option>
-                                            ))}
-                                          </select>
-
-                                          <button
-                                            type="button"
-                                            data-testid={`reel-suggestion-screenshot-${sug.id}`}
-                                            disabled={isBusy}
-                                            onClick={() => {
-                                              pendingSuggestionRef.current = sug;
-                                              suggestionFileInputRef.current?.click();
-                                            }}
-                                            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400/18 border border-amber-400/40 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-400/28 disabled:opacity-50 cursor-pointer"
-                                          >
-                                            {isBusy ? (
-                                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                            ) : (
-                                              <ImageIcon className="h-3.5 w-3.5" />
-                                            )}
-                                            Вставить скрин
-                                          </button>
-                                          <span className="text-[11px] text-slate-500">
-                                            или кликни и Cmd+V
-                                          </span>
-                                        </>
-                                      )}
-
-                                      {(sug.kind === "framing" || sug.kind === "pacing") &&
-                                        sug.configPatch &&
-                                        Object.keys(sug.configPatch).length > 0 && (
-                                          <button
-                                            type="button"
-                                            data-testid={`reel-suggestion-apply-${sug.id}`}
-                                            disabled={isBusy || isApplied}
-                                            onClick={() => void handleSuggestionAction(sug.id, "apply")}
-                                            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500/20 border border-sky-500/40 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/30 disabled:opacity-50 cursor-pointer"
-                                          >
-                                            {isBusy ? (
-                                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                            ) : (
-                                              <Check className="h-3.5 w-3.5" />
-                                            )}
-                                            {isApplied ? "Применено" : "Применить"}
-                                          </button>
-                                        )}
+                              {appliedSuggestions.length > 0 && (
+                                <div className="pt-1">
+                                  <button
+                                    type="button"
+                                    data-testid="toggle-applied-suggestions"
+                                    onClick={() => setShowAppliedSuggestions((v) => !v)}
+                                    className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-300/90 hover:text-emerald-200 cursor-pointer"
+                                  >
+                                    {showAppliedSuggestions ? (
+                                      <ChevronUp className="h-3.5 w-3.5" />
+                                    ) : (
+                                      <ChevronDown className="h-3.5 w-3.5" />
+                                    )}
+                                    Выполнено ({appliedSuggestions.length})
+                                  </button>
+                                  {showAppliedSuggestions && (
+                                    <div className="mt-2 space-y-2.5">
+                                      {appliedSuggestions.map(renderSuggestionCard)}
                                     </div>
                                   )}
                                 </div>
-                              );
-                            })}
-                          </div>
-                        )}
+                              )}
+
+                              {dismissedSuggestions.length > 0 && (
+                                <div className="pt-0.5">
+                                  <button
+                                    type="button"
+                                    data-testid="toggle-dismissed-suggestions"
+                                    onClick={() => setShowDismissedSuggestions((v) => !v)}
+                                    className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 hover:text-slate-200 cursor-pointer"
+                                  >
+                                    {showDismissedSuggestions ? (
+                                      <ChevronUp className="h-3.5 w-3.5" />
+                                    ) : (
+                                      <ChevronDown className="h-3.5 w-3.5" />
+                                    )}
+                                    Скрыто ({dismissedSuggestions.length})
+                                  </button>
+                                  {showDismissedSuggestions && (
+                                    <div className="mt-2 space-y-2.5">
+                                      {dismissedSuggestions.map(renderSuggestionCard)}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
                       </div>
                     </>
                   )}
@@ -4032,6 +4527,199 @@ export function MontagePage({
                   </div>
                 </div>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Rebuild with selected fixes modal */}
+      {rebuildModalOpen && detail && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+          onClick={() => {
+            if (!rebuildSubmitting) setRebuildModalOpen(false);
+          }}
+        >
+          <div
+            data-testid="reel-rebuild-modal"
+            className="w-full max-w-lg rounded-2xl border border-white/[0.1] bg-[#0f172a] shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-white/[0.08] px-5 py-3.5">
+              <h3 className="text-sm font-semibold text-white">Выбор правок</h3>
+              <button
+                type="button"
+                disabled={rebuildSubmitting}
+                onClick={() => setRebuildModalOpen(false)}
+                className="rounded-md p-1 text-slate-400 hover:text-white cursor-pointer disabled:opacity-50"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="max-h-[65vh] overflow-y-auto px-5 py-4 space-y-4">
+              {selectableOpenSuggestions.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Советы редактора
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const allSelectableIds = selectableOpenSuggestions.map((s) => s.id);
+                        const allChecked = allSelectableIds.every((id) =>
+                          rebuildSelectedIds.includes(id)
+                        );
+                        setRebuildSelectedIds((prev) =>
+                          allChecked
+                            ? prev.filter((id) => !allSelectableIds.includes(id))
+                            : Array.from(new Set([...prev, ...allSelectableIds]))
+                        );
+                      }}
+                      className="text-[11px] font-medium text-amber-300 hover:text-amber-200 cursor-pointer"
+                    >
+                      {selectableOpenSuggestions.every((s) =>
+                        rebuildSelectedIds.includes(s.id)
+                      )
+                        ? "Снять все"
+                        : "Выбрать все"}
+                    </button>
+                  </div>
+
+                  <div className="space-y-2">
+                    {selectableOpenSuggestions.map((sug) => {
+                      const meta = SUGGESTION_KIND_META[sug.kind] ?? SUGGESTION_KIND_META.hook_tip;
+                      const checked = rebuildSelectedIds.includes(sug.id);
+                      return (
+                        <label
+                          key={sug.id}
+                          className={`flex items-start gap-3 rounded-xl border p-3 cursor-pointer transition ${
+                            checked
+                              ? "border-amber-400/45 bg-amber-400/8"
+                              : "border-white/[0.08] bg-[#131e33]/70 hover:border-white/[0.15]"
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            data-testid={`rebuild-choice-${sug.id}`}
+                            checked={checked}
+                            onChange={() => toggleRebuildSelection(sug.id)}
+                            className="mt-0.5 h-4 w-4 rounded accent-amber-400"
+                          />
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${meta.badgeClass}`}
+                              >
+                                {meta.label}
+                              </span>
+                              <span className="text-xs font-medium text-white">
+                                {sug.title}
+                              </span>
+                            </div>
+                            {sug.phrase && (
+                              <p className="text-[11px] text-slate-400 line-clamp-2">
+                                «{sug.phrase}»
+                              </p>
+                            )}
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {appliedSuggestions.length > 0 && (
+                <div className="space-y-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-300/85">
+                    Уже добавлено
+                  </span>
+                  <div className="space-y-1.5">
+                    {appliedSuggestions.map((sug) => {
+                      const meta = SUGGESTION_KIND_META[sug.kind] ?? SUGGESTION_KIND_META.hook_tip;
+                      const canToggle = sug.kind === "cut";
+                      const checked = rebuildSelectedIds.includes(sug.id);
+                      return (
+                        <label
+                          key={sug.id}
+                          className={`flex items-center gap-3 rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-3 py-2 ${
+                            canToggle ? "cursor-pointer" : "cursor-default"
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={canToggle ? checked : true}
+                            disabled={!canToggle}
+                            onChange={() => {
+                              if (canToggle) toggleRebuildSelection(sug.id);
+                            }}
+                            className="h-4 w-4 rounded accent-emerald-400 disabled:opacity-70"
+                          />
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${meta.badgeClass}`}
+                          >
+                            {meta.label}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-xs text-slate-200">
+                            {sug.title}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {selectableOpenSuggestions.length === 0 && appliedSuggestions.length === 0 && (
+                <p className="text-xs text-slate-300">
+                  Новых советов для автоприменения нет — ролик пересоберётся с текущими настройками.
+                </p>
+              )}
+
+              {(activeDropList.length > 0 || activeOverlays.length > 0 || localFixEntries.length > 0) && (
+                <div className="rounded-lg border border-white/[0.06] bg-[#131e33]/60 px-3 py-2 text-[11px] text-slate-400">
+                  В сборку также войдут текущие настройки:{" "}
+                  {[
+                    activeDropList.length > 0 ? `вырезки (${activeDropList.length})` : null,
+                    activeOverlays.length > 0 ? `скриншоты (${activeOverlays.length})` : null,
+                    localFixEntries.length > 0 ? `правки слов (${localFixEntries.length})` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-white/[0.08] px-5 py-3">
+              <button
+                type="button"
+                disabled={rebuildSubmitting}
+                onClick={() => setRebuildModalOpen(false)}
+                className="inline-flex h-8 items-center rounded-lg border border-white/[0.1] px-3 text-xs font-medium text-slate-300 hover:text-white cursor-pointer disabled:opacity-50"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                data-testid="reel-rebuild-confirm-btn"
+                disabled={rebuildSubmitting || isJobActive || isBgReelRunning}
+                onClick={() => void handleConfirmRebuild()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
+              >
+                {rebuildSubmitting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Wand2 className="h-3.5 w-3.5" />
+                )}
+                {(() => {
+                  const newCount = selectableOpenSuggestions.filter((s) =>
+                    rebuildSelectedIds.includes(s.id)
+                  ).length;
+                  return newCount > 0 ? `Применить (${newCount}) и пересобрать` : "Пересобрать";
+                })()}
+              </button>
             </div>
           </div>
         </div>

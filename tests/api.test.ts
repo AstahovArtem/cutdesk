@@ -1461,28 +1461,43 @@ describe("Cutdeck API Integration Tests", () => {
         "Auth required",
       );
 
-      // Switch to codex-cli and set codex fields
+      // Switch to codex-cli and set codex fields including reasoning effort
       const putCodex = await api<StudioSettings>("/api/settings", {
         method: "PUT",
         body: JSON.stringify({
           aiProvider: "codex-cli",
           codexBinary: "codex",
           codexModel: "gpt-5.4",
+          codexEffort: "high",
         }),
       });
       assert.equal(putCodex.status, 200);
       assert.equal(putCodex.data.aiProvider, "codex-cli");
       assert.equal(putCodex.data.codexBinary, "codex");
       assert.equal(putCodex.data.codexModel, "gpt-5.4");
+      assert.equal(putCodex.data.codexEffort, "high");
+
+      // Check /api/agent/models returns models & effort options for codex-cli
+      const codexModels = await api<{
+        provider: string;
+        models: Array<{ id: string; supportedEfforts: string[] }>;
+        defaultEfforts: string[];
+      }>("/api/agent/models?provider=codex-cli");
+      assert.equal(codexModels.status, 200);
+      assert.equal(codexModels.data.provider, "codex-cli");
+      assert.ok(Array.isArray(codexModels.data.models) && codexModels.data.models.length > 0);
+      assert.ok(codexModels.data.models[0].supportedEfforts.length > 0);
 
       // Switch back to antigravity-cli and verify both configs remain preserved
       const putAgy = await api<StudioSettings>("/api/settings", {
         method: "PUT",
-        body: JSON.stringify({ aiProvider: "antigravity-cli" }),
+        body: JSON.stringify({ aiProvider: "antigravity-cli", agyEffort: "medium" }),
       });
       assert.equal(putAgy.status, 200);
       assert.equal(putAgy.data.aiProvider, "antigravity-cli");
       assert.equal(putAgy.data.codexModel, "gpt-5.4");
+      assert.equal(putAgy.data.codexEffort, "high");
+      assert.equal(putAgy.data.agyEffort, "medium");
     });
   });
 
@@ -1888,6 +1903,29 @@ describe("Cutdeck API Integration Tests", () => {
       assert.equal(applyFrame.status, 200);
       assert.equal(applyFrame.data.detail.localConfig.zoom?.face_y, 840);
 
+      // 3b. Batch reopen + re-apply via /suggestions/batch
+      const batchReopen = await api<{ detail: ReelProjectDetail }>(
+        `/api/reels/${uniqueSlug}/suggestions/batch`,
+        { method: "POST", body: JSON.stringify({ reopenIds: ["sug-cut-1"] }) },
+      );
+      assert.equal(batchReopen.status, 200);
+      assert.equal(
+        batchReopen.data.detail.analysis?.suggestions.find((s) => s.id === "sug-cut-1")?.status,
+        "open",
+      );
+      assert.ok(!batchReopen.data.detail.localConfig.cut?.drop?.includes("Ну вот короче"));
+
+      const batchApply = await api<{ detail: ReelProjectDetail }>(
+        `/api/reels/${uniqueSlug}/suggestions/batch`,
+        { method: "POST", body: JSON.stringify({ applyIds: ["sug-cut-1"] }) },
+      );
+      assert.equal(batchApply.status, 200);
+      assert.equal(
+        batchApply.data.detail.analysis?.suggestions.find((s) => s.id === "sug-cut-1")?.status,
+        "applied",
+      );
+      assert.ok(batchApply.data.detail.localConfig.cut?.drop?.includes("Ну вот короче"));
+
       // 4. Attach screenshot overlay linked to suggestion sug-screen-1
       const addOv = await api<{
         overlay: { id: string; file: string; mode: string };
@@ -2192,6 +2230,170 @@ describe("Cutdeck API Integration Tests", () => {
         assert.equal(vs.height, 320);
         const rotEntry = (vs.side_data_list ?? []).find((sd) => sd.rotation !== undefined);
         assert.equal(rotEntry, undefined, "baked preview should have no rotation side data");
+      } finally {
+        await api("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify({ reelsDir: prevSettings.reelsDir }),
+        });
+      }
+    });
+
+    it("Multi-take intake (filePaths + append + delete) and AI compose splice into combined.mov", async () => {
+      const prevSettings = (await api<StudioSettings>("/api/settings")).data;
+      const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cutdeck-multitake-"));
+      const tempReelsDir = path.join(tempRoot, "reels");
+      const srcDir = path.join(tempRoot, "src");
+      fs.mkdirSync(tempReelsDir, { recursive: true });
+      fs.mkdirSync(srcDir, { recursive: true });
+
+      const makeClip = (outPath: string, color: string, durationSec: number) => {
+        execFileSync(
+          "ffmpeg",
+          [
+            "-v", "error",
+            "-y",
+            "-f", "lavfi",
+            "-i", `color=c=${color}:s=360x640:d=${durationSec}:r=30`,
+            "-f", "lavfi",
+            "-i", "anullsrc=r=48000:cl=stereo",
+            "-t", String(durationSec),
+            "-c:v", "libx264",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            outPath,
+          ],
+          { stdio: "pipe" }
+        );
+      };
+
+      const take1 = path.join(srcDir, "IMG_2001.MOV");
+      const take2 = path.join(srcDir, "IMG_2002.MOV");
+      const take3 = path.join(srcDir, "IMG_2003.MOV");
+      makeClip(take1, "navy", 1.2);
+      makeClip(take2, "darkgreen", 1.0);
+      makeClip(take3, "maroon", 0.5);
+
+      await api("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({ reelsDir: tempReelsDir }),
+      });
+
+      try {
+        // 1. Import 2 takes at once into one spontaneous project
+        const imp = await api<ReelProjectDetail>("/api/reels/intake/import", {
+          method: "POST",
+          body: JSON.stringify({
+            filePaths: [take1, take2],
+            copyMode: "copy",
+            spontaneous: true,
+          }),
+        });
+        assert.equal(imp.status, 201);
+        const slug = imp.data.slug;
+        assert.equal(imp.data.sourceVideos.length, 2);
+        assert.ok(imp.data.sourceVideos.includes("IMG_2001.MOV"));
+        assert.ok(imp.data.sourceVideos.includes("IMG_2002.MOV"));
+
+        // 2. Append a 3rd take to the existing project, then delete it
+        const appended = await api<ReelProjectDetail>("/api/reels/intake/import", {
+          method: "POST",
+          body: JSON.stringify({
+            filePaths: [take3],
+            slug,
+            copyMode: "copy",
+          }),
+        });
+        assert.equal(appended.status, 201);
+        assert.equal(appended.data.sourceVideos.length, 3);
+
+        const delRes = await api<{ detail: ReelProjectDetail }>(
+          `/api/reels/${encodeURIComponent(slug)}/sources/IMG_2003.MOV`,
+          { method: "DELETE" }
+        );
+        assert.equal(delRes.status, 200);
+        assert.equal(delRes.data.detail.sourceVideos.length, 2);
+
+        // Seed transcripts for both takes so compose skips mlx-whisper in unit tests
+        const reelDir = path.join(tempReelsDir, slug);
+        for (const [stem, segs] of [
+          [
+            "IMG_2001",
+            [
+              { start: 0.0, end: 0.6, text: "Начало мысли из первого дубля." },
+              { start: 0.6, end: 1.2, text: "Слабая концовка с оговоркой." },
+            ],
+          ],
+          [
+            "IMG_2002",
+            [{ start: 0.0, end: 1.0, text: "Сильная переснятая концовка из второго дубля." }],
+          ],
+        ] as const) {
+          const workDir = path.join(reelDir, ".work", stem);
+          fs.mkdirSync(workDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(workDir, "transcript.json"),
+            JSON.stringify({
+              text: segs.map((s) => s.text).join(" "),
+              segments: segs,
+            })
+          );
+        }
+
+        // 3. Mock AI EDL picking opening from take1 + replacement ending from take2
+        mockState.nextRunTextResponse = JSON.stringify({
+          strategy: "Взяли начало из IMG_2001.MOV и заменили слабую концовку дублем IMG_2002.MOV.",
+          clips: [
+            { source: "IMG_2001.MOV", start: 0.0, end: 0.6, reason: "Начало из 1-го дубля" },
+            { source: "IMG_2002.MOV", start: 0.1, end: 0.9, reason: "Переснятая концовка из 2-го" },
+          ],
+        });
+
+        const composed = await api<{
+          plan: {
+            strategy: string;
+            primarySource?: string;
+            clips: Array<{ source: string; start: number; end: number }>;
+          };
+          detail: ReelProjectDetail;
+        }>(`/api/reels/${encodeURIComponent(slug)}/compose`, {
+          method: "POST",
+          body: JSON.stringify({
+            primarySource: "IMG_2001.MOV",
+            instruction: "Концовку взять из второго дубля",
+            background: false,
+          }),
+        });
+        assert.equal(composed.status, 200);
+        assert.equal(composed.data.plan.primarySource, "IMG_2001.MOV");
+        assert.equal(composed.data.plan.clips.length, 2);
+        assert.ok(composed.data.detail.sourceVideos.includes("combined.mov"));
+        assert.equal(composed.data.detail.localConfig.compose?.primarySource, "IMG_2001.MOV");
+        assert.equal(composed.data.detail.localConfig.compose?.clips.length, 2);
+        assert.ok(
+          fs.existsSync(path.join(reelDir, ".work", "combined", "sdr.mov")),
+          "combined sdr.mov should be cached for reel.py"
+        );
+
+        const combinedPath = path.join(reelDir, "combined.mov");
+        const probeRaw = execFileSync(
+          "ffprobe",
+          [
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=codec_name,width,height:format=duration",
+            "-of", "json",
+            combinedPath,
+          ],
+          { encoding: "utf8" }
+        );
+        const probe = JSON.parse(probeRaw) as {
+          streams: Array<{ codec_name: string; width: number; height: number }>;
+          format: { duration: string };
+        };
+        assert.equal(probe.streams[0].width, 1080);
+        assert.equal(probe.streams[0].height, 1920);
+        const dur = Number(probe.format.duration);
+        assert.ok(dur >= 1.1 && dur <= 1.7, `expected ~1.4s combined duration, got ${dur}`);
       } finally {
         await api("/api/settings", {
           method: "PUT",
